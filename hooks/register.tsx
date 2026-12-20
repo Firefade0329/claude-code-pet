@@ -58,7 +58,7 @@ const festDemo = atom({ plugin: 'pet', key: 'festDemo' } as const, '')      // /
 const cacheHit = atom({ plugin: 'pet', key: 'cacheHit' } as const, null as number | null)
 const cacheRead = atom({ plugin: 'pet', key: 'cacheRead' } as const, 0)       // this session's running totals
 const cacheAll = atom({ plugin: 'pet', key: 'cacheAll' } as const, 0)
-const cacheOld = atom({ plugin: 'pet', key: 'cacheOld' } as const, false)     // cacheHit restored from the last run
+const cacheTurn = atom({ plugin: 'pet', key: 'cacheTurn' } as const, null as number | null)      // the whole of the last turn
 const cost = atom({ plugin: 'pet', key: 'cost' } as const, null as number | null)
 const today = atom({ plugin: 'pet', key: 'today' } as const, { d: '', turns: 0, tools: 0, pats: 0, focus: 0, rests: 0, pts: 0 } as Today)
 const stats = atom({ plugin: 'pet', key: 'stats' } as const, { turns: 0, tools: 0, pats: 0, focus: 0, night: 0, longest: 0, pokes: 0, compacts: 0, breaks: 0, errors: 0, wakes: 0, bursts: 0, ignored: 0, recoveries: 0, busyDays: 0, comforts: 0, peak: 0, agentsMade: 0, swarm: 0 } as Stats)
@@ -159,7 +159,7 @@ const TOOL_KIND: Record<string, WorkKind> = {
 // the kinds that have a picture of their own; the others keep the typing pose
 const KIND_SPRITE: Partial<Record<WorkKind, Sprite>> = { read: 'read', search: 'search', web: 'web' }
 const FOCUS_MS = 25 * 60 * 1000
-const BUILD_INFO = 'v0.7.0 · built 2026-12-19 23:17'      // filled in by build.py: tells which build a conversation has loaded (/pet version)
+const BUILD_INFO = 'v0.7.1 · built 2026-12-20 02:05'      // filled in by build.py: tells which build a conversation has loaded (/pet version)
 let demoRemind = false      // true while the reminder on screen comes from the /pet rest demo (continuing is not counted)
 let moodDemoUntil = 0      // end time of a mood shown by the /pet mood demo (a demo worry is not a real worry: no recovery, no comfort is counted)
 let demoBreakEnd = 0      // end time of a break started by the /pet break demo
@@ -167,8 +167,7 @@ let autoPromptAt = 0      // the last time a prompt came that no person typed (a
 let blockedCalls = 0      // how many of her own agent-tool calls are open
 let lastHuman = 0      // the last time the person did something here (a prompt, a click on her); 0: not yet
 const liveAgents = new Map<string, { at: number; wf: boolean }>()      // agents started here that have not ended yet
-let lastLimits = ''      // what was last written to the store as 'limits' / 'cacheHit' by this conversation (no write when nothing changed)
-let lastHit = -1
+let lastLimits = ''      // what was last written to the store as 'limits' by this conversation (no write when nothing changed)
 const BREAK_MS = 5 * 60 * 1000
 const LATE_FOCUS_MS = 5 * 60 * 1000      // a focus timer found finished this long after its end (the computer slept) is dropped without credit
 
@@ -934,12 +933,18 @@ async function keepDayLocked($: any, t: Today) {
 const ACH_PER_PAGE = 5
 // the panel reads the store again when it opens: another conversation may have put a day away meanwhile
 async function toggleSum($: any) {
+  await update($, showAch, () => false)
+  await update($, showSum, v => !v)
   await quietly(async () => {
     const days = normHistory(await $.store.get('days'))
     await update($, history, () => days)
   })
-  await update($, showAch, () => false)
-  await update($, showSum, v => !v)
+  await syncShared($)
+}
+async function toggleAch($: any) {
+  await update($, showSum, () => false)
+  await update($, showAch, v => !v)
+  await syncShared($)
 }
 
 // today's counters (reset by themselves when the date changes), kept between runs
@@ -1102,6 +1107,19 @@ async function react($: any, kind: 'pat' | 'poke') {
   })
 }
 
+// How much of what was sent came from the prompt cache, in whole percent (rounded down: 100 means all of it); null when nothing was sent.
+const hitOf = (u: any): number | null => {
+  const got = num(u?.cache_read_input_tokens)
+  const all = num(u?.input_tokens) + got + num(u?.cache_creation_input_tokens)
+  return all > 0 ? Math.floor((100 * got) / all) : null
+}
+async function noteCache($: any, u: unknown): Promise<boolean> {
+  const hit = hitOf(u)
+  if (hit === null) return false
+  if ((await read($, cacheHit)) !== hit) await update($, cacheHit, () => hit)
+  return true
+}
+
 // The window the context is measured against: the person's own auto-compact window when one is set (settings, per model or for all, or the
 // environment), else the model's. The engine settles which one counts, and 'summary' is a local estimate that sends no request.
 const WINDOW_FRESH_MS = 10 * 1000      // a busy turn measures after every response: do not ask each time
@@ -1111,6 +1129,7 @@ async function contextWindow($: any, model: number, force: boolean): Promise<num
   if (!force && win.size > 0 && win.model === model && Math.abs(now - win.at) < WINDOW_FRESH_MS) return win.size
   try {
     const b = (await $.session.usage({ breakdown: 'summary' }))?.context?.breakdown
+    if (b?.apiUsage) await quietly(() => noteCache($, b.apiUsage))      // (the same answer tells what the last response took from the cache)
     const size = num(b?.rawMaxTokens)
     if (size > 0) win = { size, own: b.autocompactSource !== 'auto', model, at: now }
     else win = { size: model, own: false, model, at: now }
@@ -1131,12 +1150,21 @@ async function noteContext($: any, tokens: unknown) {
 }
 // asks again right away: after a reload (the figure kept from before may have been worked out another way) and for /pet version
 async function refreshContext($: any): Promise<boolean> {
-  const c = (await $.session.usage())?.context
+  const u = await $.session.usage()
+  // the limits and the cost too: the engine only tells of them when they move, which after a reload can take hours
+  if (Array.isArray(u?.rateLimits) && u.rateLimits.length > 0) await takeLimits($, u.rateLimits)
+  if (u?.cost && (await read($, cost)) !== u.cost.usd) await update($, cost, () => u.cost.usd)
+  const c = u?.context
   if (!c) return false
   const p = await contextPercent($, c, true)
   if (p !== null && (await read($, ctx)) !== p) await update($, ctx, () => p)
   if (p !== null) await noteContext($, c.tokens)
   return true
+}
+// the same at the end of a turn; tells whether the cache figure of the last answer is known
+async function refreshUsage($: any): Promise<boolean> {
+  await refreshContext($)
+  return noteCache($, (await $.session.usage({ breakdown: 'summary' }))?.context?.breakdown?.apiUsage)
 }
 async function windowText($: any): Promise<string> {
   try {
@@ -1174,6 +1202,78 @@ async function checkWarn($: any, kind: '5h' | 'ctx', v: number | null, limit: nu
     if (kind === '5h') await update($, armed5, () => true)
     else await update($, armedC, () => true)
   }
+}
+
+// the account's windows as the engine reports them
+async function takeLimits($: any, list: any[]) {
+  const f = (k: string) => list.find((r: any) => r.kind === k)
+  const f5 = f('five_hour')
+  const f7 = f('seven_day')
+  const no5 = !f5 && !!f7
+  if ((await read($, noFive)) !== no5) await update($, noFive, () => no5)
+  const n5 = f5 ? f5.percentUsed : null
+  const n7 = f7 ? f7.percentUsed : null
+  const r5 = f5 && f5.resetsAt ? f5.resetsAt : null
+  const r7 = f7 && f7.resetsAt ? f7.resetsAt : null
+  if ((await read($, five)) !== n5) await update($, five, () => n5)
+  if ((await read($, seven)) !== n7) await update($, seven, () => n7)
+  if ((await read($, fiveReset)) !== r5) await update($, fiveReset, () => r5)
+  if ((await read($, sevenReset)) !== r7) await update($, sevenReset, () => r7)
+  if (await read($, stale)) await update($, stale, () => false)
+  await checkWarn($, '5h', f5 ? f5.percentUsed : null, WARN_5H, f5 ? f5.resetsAt : null)
+  const lim = {
+    five: f5 ? { p: f5.percentUsed, r: f5.resetsAt } : undefined,
+    seven: f7 ? { p: f7.percentUsed, r: f7.resetsAt } : undefined,
+  }
+  const limKey = JSON.stringify(lim)
+  if (limKey !== lastLimits) {
+    lastLimits = limKey
+    await $.store.set('limits', lim)
+  }
+}
+
+type Lim = { p: number; r?: string }
+// The limits belong to the account: another conversation may know a newer figure. Inside one window the use only grows, so of two figures
+// for the same reset the larger one is the newer. A window whose reset has passed is unknown until the next answer, not still full.
+const newerLimit = (p: number | null, r: string | null, other: Lim | undefined, now: number): { p: number | null; r: string | null } => {
+  const at = (x?: string | null) => (x ? Date.parse(x) : NaN)
+  const mine = r === null || at(r) > now
+  const o = other && other.r && at(other.r) > now ? other : undefined
+  if (o && (!mine || p === null || r === null || at(o.r) - at(r) > 10 * 60000 || (Math.abs(at(o.r) - at(r)) <= 10 * 60000 && num(o.p) > p))) return { p: num(o.p), r: o.r as string }
+  return mine ? { p, r } : { p: null, r: null }
+}
+async function syncLimits($: any) {
+  const now = await $.clock.now()
+  const s = (await $.store.get('limits')) as { five?: Lim; seven?: Lim } | undefined
+  const p5 = await read($, five)
+  const r5 = await read($, fiveReset)
+  const n5 = newerLimit(p5, r5, s?.five, now)
+  if (n5.p !== p5) await update($, five, () => n5.p)
+  if (n5.r !== r5) await update($, fiveReset, () => n5.r)
+  const p7 = await read($, seven)
+  const r7 = await read($, sevenReset)
+  const n7 = newerLimit(p7, r7, s?.seven, now)
+  if (n7.p !== p7) await update($, seven, () => n7.p)
+  if (n7.r !== r7) await update($, sevenReset, () => n7.r)
+}
+// What the conversations share (today, the totals, the points, the achievements, the streak, the limits): a conversation that is only open
+// must not go on showing what it knew when something last happened in it. Once a minute, and when a panel opens.
+async function syncShared($: any) {
+  await quietly(() => locked(async () => {
+    const day = dayOf(await $.clock.now())
+    const t = (await $.store.get('today')) as Today | undefined
+    if (t && t.d === day) await update($, today, () => normToday(t, day))
+    const st = (await $.store.get('stats')) as Stats | undefined
+    if (st) await update($, stats, () => normStats(st))
+    const a = num(await $.store.get('affection'))
+    if (a > (await read($, affection))) await update($, affection, () => a)
+    const got = (await $.store.get('achieved')) as string[] | undefined
+    const mine = await read($, achieved)
+    if (Array.isArray(got) && got.some(x => !mine.includes(x))) await update($, achieved, () => Array.from(new Set(mine.concat(got))))
+    const sk = (await $.store.get('streak')) as Streak | undefined
+    if (sk && sk.last) await update($, streak, () => ({ last: String(sk.last), n: num(sk.n), max: num(sk.max) }))
+  }))
+  await quietly(() => syncLimits($))
 }
 
 async function dismissWarn($: any) {
@@ -1383,7 +1483,6 @@ async function migrateModelLocked($: any) {
 }
 
 async function restoreSaved($: any) {
-  await quietly(() => refreshContext($))
   try {
     await quietly(() => locked(() => migrateModelLocked($)))      // (it fails alone: the rest of the restore goes on)
     const a = num(await $.store.get('affection'))
@@ -1407,11 +1506,7 @@ async function restoreSaved($: any) {
       await update($, sevenReset, () => (s7 && s7.r ? s7.r : null))
       await update($, stale, () => true)
     }
-    const ch = await $.store.get('cacheHit')
-    if (typeof ch === 'number') {
-      await update($, cacheHit, () => ch)
-      await update($, cacheOld, () => true)
-    }
+    await quietly(() => refreshContext($))      // (after the saved figures: what the engine knows now is newer than they are)
     const days = normHistory(await $.store.get('days'))
     await update($, history, () => days)
     const td = (await $.store.get('today')) as Today | undefined
@@ -1598,6 +1693,7 @@ export const register: Register = on => {
     })
     // every minute: redraw so the countdowns move
     $.clock.every(60000, async () => {
+      await syncShared($)
       await update($, tick, n => n + 1)
     })
     await registerDemo($)
@@ -1727,13 +1823,14 @@ export const register: Register = on => {
           const a = (await read($, cacheAll)) + total
           await update($, cacheRead, () => r)
           await update($, cacheAll, () => a)
-          const hit = Math.round((100 * r) / a)
-          await update($, cacheHit, () => hit)
-          await update($, cacheOld, () => false)
-          if (hit !== lastHit) {
-            lastHit = hit
-            await $.store.set('cacheHit', hit)
-          }
+          const turnHit = hitOf(u)
+          await update($, cacheTurn, () => turnHit)
+          // the last answer of the turn (the measurements in between are thinned out); without that figure, the turn's own
+          $.clock.after(20, async () => {
+            let known = false
+            await quietly(async () => { known = await refreshUsage($) })
+            if (!known) await update($, cacheHit, () => turnHit)
+          })
         }
       }
       if (e.reason === 'answer') {
@@ -1755,10 +1852,15 @@ export const register: Register = on => {
       } else if (e.reason === 'error') {
         await setMode($, 'worry')
         await settleLater($, 'worry')
-        await bumpStats($, { errors: 1 })
+        if (tools > 0) await bumpToday($, 0, tools, 0, 0)
+        await bumpStats($, { errors: 1, tools })
         await feel($, 'worried')
       } else {
         await setMode($, 'idle')
+        if (tools > 0) {      // (interrupted: the calls were made all the same)
+          await bumpToday($, 0, tools, 0, 0)
+          await bumpStats($, { tools })
+        }
       }
     })
     return next(e)
@@ -1797,7 +1899,6 @@ export const register: Register = on => {
   })
 
   on('session.measure', async ($, e, next) => {
-    const f = (k: string) => e.rateLimits.find(r => r.kind === k)
     if (e.changed.includes('context')) {
       const cp = await contextPercent($, e.context, false)
       if ((await read($, ctx)) !== cp) await update($, ctx, () => cp)
@@ -1805,30 +1906,8 @@ export const register: Register = on => {
       await checkWarn($, 'ctx', cp, WARN_CTX)
     }
     if (e.changed.includes('cost') && e.cost && (await read($, cost)) !== e.cost.usd) await update($, cost, () => e.cost!.usd)
-    if (e.changed.includes('rateLimits')) {
-      const f5 = f('five_hour')
-      const f7 = f('seven_day')
-      const no5 = !f5 && !!f7
-      if ((await read($, noFive)) !== no5) await update($, noFive, () => no5)
-      const n5 = f5 ? f5.percentUsed : null
-      const n7 = f7 ? f7.percentUsed : null
-      const r5 = f5 && f5.resetsAt ? f5.resetsAt : null
-      const r7 = f7 && f7.resetsAt ? f7.resetsAt : null
-      if ((await read($, five)) !== n5) await update($, five, () => n5)
-      if ((await read($, seven)) !== n7) await update($, seven, () => n7)
-      if ((await read($, fiveReset)) !== r5) await update($, fiveReset, () => r5)
-      if ((await read($, sevenReset)) !== r7) await update($, sevenReset, () => r7)
-      if (await read($, stale)) await update($, stale, () => false)
-      await checkWarn($, '5h', f5 ? f5.percentUsed : null, WARN_5H, f5 ? f5.resetsAt : null)
-      const lim = {
-        five: f5 ? { p: f5.percentUsed, r: f5.resetsAt } : undefined,
-        seven: f7 ? { p: f7.percentUsed, r: f7.resetsAt } : undefined,
-      }
-      const limKey = JSON.stringify(lim)
-      if (limKey !== lastLimits) {
-        lastLimits = limKey
-        await $.store.set('limits', lim)
-      }
+    if (e.changed.includes('rateLimits') || (e.rateLimits.length > 0 && (await read($, stale)))) {
+      await takeLimits($, e.rateLimits)
     }
     return next(e)
   })
@@ -1899,7 +1978,9 @@ export const register: Register = on => {
     const r5 = await read($, fiveReset)
     const r7 = await read($, sevenReset)
     const hit = await read($, cacheHit)
-    const hitOld = await read($, cacheOld)
+    const hitTurn = await read($, cacheTurn)
+    const hitAll = await read($, cacheAll)
+    const hitAvg = hitAll > 0 ? Math.floor((100 * (await read($, cacheRead))) / hitAll) : null
     const usd = await read($, cost)
     const td = await read($, today)
     const have = await read($, achieved)
@@ -1941,7 +2022,7 @@ export const register: Register = on => {
     if (e.surface === 'desktop') lastFit = { cols: e.props.bodyColumns, need, rows: num(e.props.maxRows) }
     const narrow = e.props.bodyColumns < need      // the right-hand columns do not fit: their two buttons go into the button row
     const sumBtn = <Button key="sum" label={sumLabel} plain dimColor onPress={() => toggleSum($)} />
-    const achBtn = <Button key="ach" label={`成就 ${have.filter(id => ACHS.some(a => a.id === id)).length}/${ACHS.length} ${open ? '▾' : '▸'}`} plain dimColor onPress={() => { update($, showAch, v => !v); update($, showSum, () => false) }} />
+    const achBtn = <Button key="ach" label={`成就 ${have.filter(id => ACHS.some(a => a.id === id)).length}/${ACHS.length} ${open ? '▾' : '▸'}`} plain dimColor onPress={() => toggleAch($)} />
     const btnRow = (
       <Box flexDirection="row" columnGap={e.surface === 'desktop' ? 1 : 2} rowGap={0} flexWrap={e.surface === 'desktop' && !narrow ? 'nowrap' : 'wrap'}>
         <Button key="pat" label="摸摸头" plain dimColor onPress={() => react($, 'pat')} />
@@ -1977,6 +2058,7 @@ export const register: Register = on => {
     // stays within seven.
     const tab = await read($, sumTab)
     const page = await read($, achPage)
+    const pct = (v: number | null) => (v === null ? '--' : `${v}%`)
     const tabBtn = (id: SumTab, label: string) => <Button key={'st-' + id} label={`${tab === id ? '▾' : '▸'} ${label}`} plain dimColor={tab !== id} onPress={() => update($, sumTab, () => id)} />
     const sumPanel = sum ? (
       <Box flexDirection="column" paddingX={2}>
@@ -1988,9 +2070,10 @@ export const register: Register = on => {
         {tab === 'today' ? (
           <Box flexDirection="column">
             <Text>{say('summary', lvl, Math.floor(now / 86400000))}</Text>
-            <Text dimColor>{`· 对话 ${gone.turns} 轮，调用工具 ${gone.tools} 次${gone.turns > 0 ? `（平均每轮 ${Math.round(gone.tools / gone.turns)} 次）` : ''}`}</Text>
+            <Text dimColor>{`· 对话 ${gone.turns} 轮，调用工具 ${gone.tools} 次${gone.turns > 0 ? `（含助手，平均每轮 ${Math.round(gone.tools / gone.turns)} 次）` : ''}`}</Text>
             <Text dimColor>{`· 番茄钟 ${gone.focus} 个（专注 ${gone.focus * 25} 分钟）　摸摸头 ${gone.pats} 次`}</Text>
             <Text dimColor>{`· 今日心意 +${Math.round(gone.pts * 10) / 10}（每天最多：对话 25，摸头 5，番茄钟 8，完整休息 4；签到和成就另算）`}</Text>
+            <Text dimColor>{`· 缓存命中　最近一次 ${pct(hit)} · 上一轮 ${pct(hitTurn)} · 这个对话平均 ${pct(hitAvg)}`}</Text>
           </Box>
         ) : null}
         {tab === 'week' ? (
@@ -2073,7 +2156,7 @@ export const register: Register = on => {
             <Box flexDirection="column" gap={0} flexShrink={0}>
               {skip5 ? null : <Text dimColor wrap="truncate">{`5H 重置 ${untilText(r5, now)}`}</Text>}
               <Text dimColor wrap="truncate">{`7D 重置 ${untilText(r7, now)}`}</Text>
-              <Text dimColor wrap="truncate">{`缓存 ${hit === null ? '--' : hit + '%'}${hitOld ? '*' : ''}`}</Text>
+              <Text dimColor wrap="truncate">{`缓存 ${hit === null ? '--' : hit + '%'}`}</Text>
               <Text dimColor wrap="truncate">{heartText}</Text>
             </Box>
             <Box flexDirection="column" gap={0} flexShrink={0}>

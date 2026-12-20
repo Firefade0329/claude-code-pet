@@ -7,9 +7,12 @@ let toastSink: string[] | null = null
 let toolGate: Promise<void> | null = null
 let releaseGate: () => void = () => {}      // a test sets it to keep a call to the Agent tool open until it opens the gate
 // everything beneath the plugin that a real session would answer
-async function engine($: any, on: any, entries?: Record<string, unknown>) {
+async function engine($: any, on: any, entries?: Record<string, unknown>, shared?: boolean) {
   const clock = mock.clock(on)
-  mock.store(on, entries)
+  if (shared && entries) {      // a store the test can write to as well, as another conversation does
+    on('store.get', (_: any, e: any) => ({ value: entries[e.key] } as any))
+    on('store.set', (_: any, e: any) => { entries[e.key] = e.value; return { value: undefined } as any })
+  } else mock.store(on, entries)
   on('ui.toast', (_: any, e: any) => { toastSink?.push(e.text); return { value: undefined } as any })
   on('fs.read', () => ({ value: { base64: 'AAAA' } } as any))
   on('session.start', () => ({ cwd: '/test' } as any))
@@ -1918,14 +1921,14 @@ test('bars: CTX also says the tokens in use of the window; the countdown joins t
 })
 
 // the band is not tall and the desktop does not scroll it with the wheel: no page of a panel may grow past what fits
-test('panels: no page of the summary has more than four lines of text; the chart is on a page of its own', async ($, on) => {
+test('panels: no page of the summary has more than five lines of text; the chart is on a page of its own', async ($, on) => {
   await engine($, on)
   const m = await mount($, 'desktop')
   const before = (await m.findAll({ type: 'Text' })).length
   await press($, 'sum')
   for (const id of ['today', 'week', 'all']) {
     await press($, 'st-' + id)
-    expect((await m.findAll({ type: 'Text' })).length - before).toBeLessThan(5)
+    expect((await m.findAll({ type: 'Text' })).length - before).toBeLessThan(6)
     expect((await m.findAll({ type: 'Svg' })).filter((n: any) => n.props.alt === 'last seven days').length).toBe(id === 'week' ? 1 : 0)
   }
 })
@@ -1960,4 +1963,132 @@ test('context: a conversation that is loaded again shows the right fill at once,
   await startSession($, clock)
   expect(await bars(m)).toContain('>53%<')
   expect(await bars(m)).toContain('>37/70万<')
+})
+
+// ---------- 0.7.1: figures that went stale ----------
+type Live = { read: number; fresh: number; wrote?: number; api?: boolean; limits?: any[]; usd?: number; tokens?: number }
+const usageEngine = (on: any, live: Live) => {
+  on('session.measure', (_: any, e: any) => ({ changed: e.changed } as any))
+  on('session.usage', (_: any, e: any) => {
+    const apiUsage = live.api === false ? null : { input_tokens: live.fresh, output_tokens: 1, cache_read_input_tokens: live.read, cache_creation_input_tokens: live.wrote ?? 0 }
+    const breakdown = e.breakdown ? { rawMaxTokens: 700000, autocompactSource: 'settings', apiUsage } : undefined
+    return { value: { startedAt: 0, rateLimits: live.limits ?? [], cost: live.usd === undefined ? undefined : { usd: live.usd }, context: { tokens: live.tokens ?? 100000, window: 1000000, breakdown } } } as any
+  })
+}
+const endTurn = ($: any, id: string, read: number, fresh: number, reason = 'answer') =>
+  $.turn.complete({ reason, answer: '', durationMs: 1000, isAborted: false, turnId: id, usage: { input_tokens: fresh, output_tokens: 1, cache_read_input_tokens: read, cache_creation_input_tokens: 0, model: 'x' } } as any)
+
+test('cache: the figure follows the answers while a long turn is still running', async ($, on) => {
+  const live: Live = { read: 100, fresh: 900 }
+  usageEngine(on, live)
+  const clock = await engine($, on)
+  const m = await mount($, 'desktop')
+  expect(await hasText(m, /^缓存 --$/)).toBe(true)
+  await $.turn.start({ text: 'hi', turnId: 'c1' } as any)
+  await fill($, 100000)
+  expect(await hasText(m, /^缓存 10%$/)).toBe(true)
+  Object.assign(live, { read: 996, fresh: 4 })
+  await clock.advance(11000)
+  await fill($, 110000)
+  expect(await hasText(m, /^缓存 99%$/)).toBe(true)      // (rounded down: 100 would mean all of it)
+})
+
+test('cache: one answer after the cache ran out shows as what it was, whatever came before; the summary has the turn and the average', async ($, on) => {
+  const live: Live = { read: 990, fresh: 10 }
+  usageEngine(on, live)
+  const clock = await engine($, on)
+  const m = await mount($, 'desktop')
+  for (const id of ['a', 'b', 'c', 'd']) await endTurn($, id, 99000, 1000)
+  await clock.advance(1000)
+  expect(await hasText(m, /^缓存 99%$/)).toBe(true)
+  Object.assign(live, { read: 10, fresh: 20, wrote: 70 })
+  await endTurn($, 'e', 10000, 90000)
+  await clock.advance(1000)
+  expect(await hasText(m, /^缓存 10%$/)).toBe(true)
+  await press($, 'sum')
+  expect(await hasText(m, /缓存命中　最近一次 10% · 上一轮 10% · 这个对话平均 81%/)).toBe(true)
+})
+
+test('cache: without the figure of the last answer, the turn just ended is shown', async ($, on) => {
+  usageEngine(on, { read: 0, fresh: 0, api: false })
+  const clock = await engine($, on)
+  const m = await mount($, 'desktop')
+  await endTurn($, 'a', 600, 400)
+  await clock.advance(1000)
+  expect(await hasText(m, /^缓存 60%$/)).toBe(true)
+})
+
+test('cache: a new conversation does not show the figure of another one', async ($, on) => {
+  const clock = await engine($, on, { model: 2, cacheHit: 66 })
+  await startSession($, clock)
+  expect(await hasText(await mount($, 'desktop'), /^缓存 --$/)).toBe(true)
+})
+
+const FADED = 'opacity="0.45"'
+test('limits: after loading, the figures the engine has are taken over at once and are not shown as old', async ($, on) => {
+  usageEngine(on, { read: 9, fresh: 1, limits: [{ ...WEEK, percentUsed: 34 }], usd: 9.47 })
+  const clock = await engine($, on, { model: 2, limits: { seven: { p: 27, r: WEEK.resetsAt } } })
+  await startSession($, clock)
+  const m = await mount($, 'desktop')
+  expect(await bars(m)).toContain('>34%<')
+  expect((await bars(m)).replaceAll('\\', '')).not.toContain(FADED)
+  expect(await hasText(m, /本会话 \$9\.47/)).toBe(true)
+})
+
+test('limits: restored figures stay pale until the engine says something, then not, even if nothing moved', async ($, on) => {
+  on('session.measure', (_: any, e: any) => ({ changed: e.changed } as any))
+  const clock = await engine($, on, { model: 2, limits: { seven: { p: 27, r: WEEK.resetsAt } } })
+  await startSession($, clock)
+  const m = await mount($, 'desktop')
+  expect((await bars(m)).replaceAll('\\', '')).toContain(FADED)
+  await $.session.measure({ context: { window: 1000000, percent: 5 }, rateLimits: [{ ...WEEK, percentUsed: 27 }], changed: ['context'] } as any)
+  expect((await bars(m)).replaceAll('\\', '')).not.toContain(FADED)
+})
+
+test('shared: a conversation that is only open follows what another one does, within a minute', async ($, on) => {
+  on('session.measure', (_: any, e: any) => ({ changed: e.changed } as any))
+  const other: Record<string, unknown> = { model: 2, affection: 2000, achieved: ['first'], streak: { last: dayKeyOfStart, n: 1, max: 1 }, today: { d: dayKeyOfStart, turns: 3, tools: 5, pats: 0, focus: 0, rests: 0, pts: 1 } }
+  const clock = await engine($, on, other, true)
+  await startSession($, clock)
+  const m = await mount($, 'desktop')
+  await $.session.measure({ context: { window: 1000000 }, rateLimits: [{ ...WEEK, percentUsed: 27 }], changed: ['rateLimits'] } as any)
+  Object.assign(other, { today: { d: dayKeyOfStart, turns: 40, tools: 900, pats: 0, focus: 0, rests: 0, pts: 20 } })
+  other.affection = 2500
+  other.achieved = ['first', 't100']
+  other.limits = { seven: { p: 34, r: WEEK.resetsAt } }
+  expect(await countBtn(m, /今日 3 轮/)).toBe(1)
+  await clock.advance(61000)
+  expect(await countBtn(m, /今日 40 轮·900 工具/)).toBe(1)
+  expect(await countBtn(m, /成就 2\/55/)).toBe(1)
+  expect(await hasText(m, /✦2/)).toBe(true)
+  expect(await bars(m)).toContain('>34%<')
+})
+
+test('shared: an older figure in the store does not push a newer one back; a window that was reset is unknown, not still full', async ($, on) => {
+  on('session.measure', (_: any, e: any) => ({ changed: e.changed } as any))
+  const other: Record<string, unknown> = { model: 2 }
+  const clock = await engine($, on, other, true)
+  await startSession($, clock)
+  const m = await mount($, 'desktop')
+  const soon = new Date(DAY0 + 10 * 60000).toISOString()
+  await $.session.measure({ context: { window: 1000000 }, rateLimits: [{ ...FIVE, percentUsed: 72, resetsAt: soon }, { ...WEEK, percentUsed: 34 }], changed: ['rateLimits'] } as any)
+  other.limits = { five: { p: 50, r: soon }, seven: { p: 27, r: WEEK.resetsAt } }
+  await clock.advance(61000)
+  expect(await bars(m)).toContain('>72%<')
+  expect(await bars(m)).toContain('>34%<')
+  await clock.advance(11 * 60000)
+  expect(await bars(m)).not.toContain('>72%<')
+  expect(await bars(m)).toContain('>34%<')
+})
+
+test('tools: the calls of a turn that was interrupted or failed count too, the turn does not', async ($, on) => {
+  await engine($, on)
+  const m = await mount($, 'desktop')
+  for (const [id, reason] of [['i', 'aborted'], ['f', 'error']] as [string, string][]) {
+    await $.turn.start({ text: 'hi', turnId: id } as any)
+    await $.tool.call({ tool: 'Bash', tool_use_id: id + '1', command: 'ls' } as any)
+    await $.tool.call({ tool: 'Bash', tool_use_id: id + '2', command: 'ls' } as any)
+    await endTurn($, id, 1, 1, reason)
+  }
+  expect(await countBtn(m, /今日 0 轮·4 工具/)).toBe(1)
 })

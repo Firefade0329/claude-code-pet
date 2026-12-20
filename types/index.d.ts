@@ -20,7 +20,7 @@ declare module 'claude-code' {
       cacheHit: number | null
       cacheRead: number
       cacheAll: number
-      cacheOld: boolean
+      cacheTurn: number | null
       cost: number | null
       today: Today
       stats: Stats
