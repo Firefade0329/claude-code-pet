@@ -4,7 +4,7 @@ A small plugin for Claude Code that puts a Q-version maid mascot above the promp
 
 > **Language note:** all in-app text (her lines, buttons, achievements) is **Chinese (简体中文)** for now. It is an unofficial community plugin and is not affiliated with Anthropic.
 
-> **Tested version / 已测试版本：Claude Code 2.1.321** (desktop; automated tests also on 2.1.292). **2.1.286 and earlier are no longer verified** (the layout uses `columnGap` / `rowGap` since 0.4.1). The terminal layout has only been checked by automated tests, not by eye. 其他版本未验证；终端版只在自动化测试里验证过，没有实际观察。
+> **Tested version / 已测试版本：Claude Code 2.1.353** (desktop and automated tests). **2.1.286 and earlier are no longer verified** (the layout uses `columnGap` / `rowGap` since 0.4.1). The terminal layout has only been checked by automated tests, not by eye. 其他版本未验证；终端版只在自动化测试里验证过，没有实际观察。
 
 ## 截图 / Screenshots
 
@@ -36,13 +36,14 @@ A small plugin for Claude Code that puts a Q-version maid mascot above the promp
 
 **等助手汇报**（v0.6.0 起）：她自己对 Agent 工具的调用还没返回（旧版本的 Task、TaskOutput 也算），或者这一轮已经结束、助手们或工作流还在后台跑时，她不再显示敲键盘，而是“等助手汇报”的姿势和台词（这时不会犯困）。助手们自己的运行、自己调用工具，都不算她在工作，也不会改变她的姿势；助手都结束后她回到待机。
 
-**用量一览**：CTX（上下文）、5H、7D 三条进度条，5H/7D 的重置倒计时，缓存命中率，本会话花费，今日轮数/工具/番茄数。
+**用量一览**：CTX（上下文，按你设置的自动压缩窗口算，没设就按模型上限）、5H、7D 三条进度条，5H/7D 的重置倒计时，缓存命中率，本会话花费，今日轮数/工具/番茄数。
 
 **互动**
 - 摸摸头、戳一下：有各自的反应和台词；摸头每天前 5 次加好感度。
 - 随时可以点“隐藏”收起桌宠，再点“显示桌宠”叫出来；番茄钟进行中按钮会变成“放弃专注 · 剩 N 分”。
 - 好感度 20 级、3 个阶段（Lv.1–6 主仆，Lv.7 起朋友，Lv.14 起家人），台词和升级姿势随阶段变化。点数怎么来、每天最多多少，见下面的“好感度怎么算”。
-- 成就 44 个（含 5 个隐藏成就）：分组折叠、已解锁/未解锁分开显示、累计型成就显示进度，解锁后按难度奖励好感度。
+- 满级之后还有“羁绊”：每多 250 点升一级，显示成 `✦`。
+- 成就 55 个（含 5 个隐藏成就）：分组折叠、已解锁/未解锁分开显示、累计型成就显示进度，解锁后按难度奖励好感度。
 - 每日首次使用问候，连续使用天数。
 
 ## 心情
@@ -98,15 +99,17 @@ A small plugin for Claude Code that puts a Q-version maid mascot above the promp
 - 5 小时额度到 80%、上下文到 85% 时提醒（每次越过阈值提醒一次，回落到阈值以下 5 个百分点后会重新提醒；5 小时额度按重置周期，多个对话只提醒一次）。
 - 上下文到 80% 时出现“压缩上下文”按钮：只会把 `/compact ` 填进输入框，由你按回车确认，不会自动发送；输入框里已经有内容时不会覆盖，会提示你先发送或清空。
 
+**节日**：圣诞、跨年、元旦、除夕、春节、情人节、中秋有专门的台词，部分日子会有雪花、花瓣、金光或爱心飘过。按电脑的本地日期判断，不联网。
+
 **番茄钟**：25 分钟专注，结束后自动进入 5 分钟休息（发消息、开新番茄钟或点“结束休息”会提前结束；摸头和戳一下不会）。电脑睡眠等原因导致番茄钟结束得太晚（超过 5 分钟才被发现）时，不计入番茄。
 
-**今日小结**：点“今日 N 轮 …”展开当天和累计的统计（窗口够宽时在右侧信息栏里，窗口较窄时在按钮行里）。
+**今日小结**：点“今日 N 轮 …”展开当天、近 7 天（柱状图）和累计的统计，分三页（窗口够宽时在右侧信息栏里，窗口较窄时在按钮行里）。
 
-**演示命令**：`/pet <long|rest|ach|hello|focus|break|compact|warn|level N|mood 名字|read|search|web|edit|run|agent|wlong|swarm N|watch|start|cancel|version>` 可以预览各种提醒和姿势，不计入任何统计（`/pet rest` 演示出来的休息提醒也不会让你累计“不听劝”）。
+**演示命令**：`/pet <long|rest|ach|hello|focus|break|compact|warn|level N|bond|mood 名字|fest 效果|read|search|web|edit|run|agent|wlong|swarm N|watch|start|cancel|version>` 可以预览各种提醒和姿势，不计入任何统计（`/pet rest` 演示出来的休息提醒也不会让你累计“不听劝”）。
 
 ## 安装
 
-需要一个带插件“hooks 模块”能力的 Claude Code（现在开发和测试用的是 **2.1.321**，自动化测试也在 2.1.292 上跑过；最早的 2.1.286 现在**没有再验证**，其他版本没有验证过）。
+需要一个带插件“hooks 模块”能力的 Claude Code（现在开发和测试用的是 **2.1.353**；最早的 2.1.286 现在**没有再验证**，其他版本没有验证过）。
 
 方式一：单次会话加载
 
@@ -130,7 +133,7 @@ Windows 路径要写成 `D:\\path\\to\\pet`。以上安装方式最初在 Claude
 
 | 界面 | 表现 |
 |---|---|
-| 桌面端 Code 标签页 | 完整版：小人图像、进度条、按钮、右侧信息栏。窗口窄于约 97 格时自动隐藏右栏（按钮行或“今日”文字变长时会更早切换；这个数是在作者一台电脑上量的，别人的缩放不同时可能差一两格），“今日”和“成就”两个按钮会改到按钮行里，仍然可以点。 |
+| 桌面端 Code 标签页 | 完整版：小人图像、进度条、按钮、右侧信息栏。窗口窄于约 93 格时自动隐藏右栏（按钮行或“今日”文字变长时会更早切换；这个数是在作者一台电脑上量的，别人的缩放不同时可能差一两格），“今日”和“成就”两个按钮会改到按钮行里，仍然可以点。 |
 | 终端 | 精简版：一行文字状态加同样的按钮和面板，没有图片和进度条图形。 |
 | 其他界面 | 与终端相同的文字版。 |
 
@@ -138,7 +141,7 @@ Windows 路径要写成 `D:\\path\\to\\pet`。以上安装方式最初在 Claude
 
 ## 关于数据
 
-- 5H / 7D 额度、花费、上下文百分比都来自 Claude Code 本身提供的数据。当前账号没有提供某项时（例如使用 API 密钥的账号可能没有 5H/7D 额度），对应位置显示 `--`，其余功能不受影响。
+- 5H / 7D 额度、花费、上下文百分比都来自 Claude Code 本身提供的数据。当前账号没有提供某项时（例如使用 API 密钥的账号可能没有 5H/7D 额度），对应位置显示 `--`（只报告每周额度的套餐会直接不画 5H），其余功能不受影响。
 - 好感度、成就、统计、连续天数保存在 Claude Code 的插件存档里，所有对话共用。存档位置由 Claude Code 决定：在作者的电脑上是 `~/.claude/plugins/store/` 下的一个 JSON 文件，其他版本没有验证。想重置，删掉该文件即可。
 - 已知限制：两个对话在同一毫秒级的时间里同时写存档时，个别计数可能少记一次，或某个成就的奖励被重复发放一次（概率很低；顺序发生的情况有保护，不会互相覆盖）。
 - 插件不联网，只读取自己的 `assets/` 图片，并通过 Claude Code 的插件接口读写存档。点“压缩上下文”时，会读一下输入框是否为空，并把 `/compact ` 填进去（不保存、不上传、不发送）。

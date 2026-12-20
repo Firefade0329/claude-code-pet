@@ -1,7 +1,7 @@
 ﻿import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import type { PetMode, ReactKind, Sprite, Stats, Streak, Today, WorkKind } from '../types'
+import type { DayRec, PetMode, ReactKind, Sprite, Stats, Streak, SumTab, Today, WorkKind } from '../types'
 
 // ---- sprites: assets/<pose>.webp next to this plugin, read on first use (keeps the module small and quick to load) ----
 const spriteCache: Record<string, string> = {}
@@ -49,6 +49,12 @@ const seven = atom({ plugin: 'pet', key: 'seven' } as const, null as number | nu
 const fiveReset = atom({ plugin: 'pet', key: 'fiveReset' } as const, null as string | null)
 const sevenReset = atom({ plugin: 'pet', key: 'sevenReset' } as const, null as string | null)
 const stale = atom({ plugin: 'pet', key: 'stale' } as const, false)   // 5H/7D restored from the last run, not yet confirmed
+const noFive = atom({ plugin: 'pet', key: 'noFive' } as const, false)      // the account reports a weekly window but no 5-hour one: its bar and countdown are left out
+const ctxNote = atom({ plugin: 'pet', key: 'ctxNote' } as const, '')      // '21/70万': tokens in use of the window they are measured against
+const history = atom({ plugin: 'pet', key: 'history' } as const, [] as DayRec[])      // the days before today, oldest first
+const sumTab = atom({ plugin: 'pet', key: 'sumTab' } as const, 'today' as SumTab)      // the page of the summary panel
+const achPage = atom({ plugin: 'pet', key: 'achPage' } as const, 0)      // the page of the unfolded achievement group
+const festDemo = atom({ plugin: 'pet', key: 'festDemo' } as const, '')      // /pet fest: the effect that is being shown
 const cacheHit = atom({ plugin: 'pet', key: 'cacheHit' } as const, null as number | null)
 const cacheRead = atom({ plugin: 'pet', key: 'cacheRead' } as const, 0)       // this session's running totals
 const cacheAll = atom({ plugin: 'pet', key: 'cacheAll' } as const, 0)
@@ -103,6 +109,11 @@ const SUM_LABEL_BASE = 21
 // block must then go earlier, or its last column is cut off.
 const ROW_BASE_COST = 40
 const cells = (t: string) => Array.from(t).reduce((n, ch) => n + ((ch.codePointAt(0) as number) >= 0x2e80 ? 2 : 1), 0)
+// 10958 -> '1.1万': the count sits in a button whose length decides whether the right-hand block fits
+const shortCount = (n: number) => (n < 10000 ? String(n) : `${Math.floor(n / 1000) / 10}万`)
+// A short 'today' button lets the block stay a little longer, but only this many cells: the other rows of the block need their room too.
+const SUM_LABEL_GAIN = 4
+let lastFit = { cols: 0, need: 0, rows: 0 }      // what the last desktop drawing had and needed, for /pet version
 const rowCost = (labels: string[]) => labels.reduce((n, t) => n + cells(t) + 3, 0)
 // ---- mood ----
 // A mood is worked out from what is going on, and is never saved. It only changes the face and the line she shows while she is plainly idle.
@@ -148,7 +159,7 @@ const TOOL_KIND: Record<string, WorkKind> = {
 // the kinds that have a picture of their own; the others keep the typing pose
 const KIND_SPRITE: Partial<Record<WorkKind, Sprite>> = { read: 'read', search: 'search', web: 'web' }
 const FOCUS_MS = 25 * 60 * 1000
-const BUILD_INFO = 'v0.6.1 · built 2026-11-10 13:08'      // filled in by build.py: tells which build a conversation has loaded (/pet version)
+const BUILD_INFO = 'v0.7.0 · built 2026-12-19 23:17'      // filled in by build.py: tells which build a conversation has loaded (/pet version)
 let demoRemind = false      // true while the reminder on screen comes from the /pet rest demo (continuing is not counted)
 let moodDemoUntil = 0      // end time of a mood shown by the /pet mood demo (a demo worry is not a real worry: no recovery, no comfort is counted)
 let demoBreakEnd = 0      // end time of a break started by the /pet break demo
@@ -182,6 +193,40 @@ const levelOf = (n: number) => {
   return l
 }
 // 0: servant and master, 1: still a maid but like a friend, 2: family, with a little more
+// After Lv.20 the points go on counting: every BOND_STEP of them is one step of the bond. Worked out from the points, so nothing new is saved.
+const BOND_STEP = 250
+const bondOf = (aff: number) => Math.max(0, Math.floor((aff - THRESH[MAX_LEVEL - 1]) / BOND_STEP))
+
+// ---- festivals ----
+// Lunar dates (month, day) by year: the first day of the Spring Festival, and the Mid-Autumn day. A year that is not listed has none.
+const SPRING: Record<number, number[]> = { 2027: [2, 6], 2028: [1, 26], 2029: [2, 13], 2030: [2, 3], 2031: [1, 23], 2032: [2, 11], 2033: [1, 31], 2034: [2, 19], 2035: [2, 8] }
+const MOON: Record<number, number[]> = { 2027: [9, 15], 2028: [10, 3], 2029: [9, 22], 2030: [9, 12], 2031: [10, 1], 2032: [9, 19], 2033: [9, 8], 2034: [9, 27], 2035: [9, 16] }
+type Fest = '' | 'xmas' | 'yearEnd' | 'newYear' | 'springEve' | 'spring' | 'valentine' | 'moon'
+type Fx = '' | 'snow' | 'petals' | 'gold' | 'hearts'
+const FX_NAMES = ['snow', 'petals', 'gold', 'hearts']
+const FEST_FX: Record<Fest, Fx> = { '': '', xmas: 'snow', yearEnd: 'gold', newYear: 'gold', springEve: 'gold', spring: 'gold', valentine: 'hearts', moon: 'gold' }
+const festOf = (ms: number): Fest => {
+  const d = new Date(ms)
+  const y = d.getFullYear()
+  const md = (d.getMonth() + 1) * 100 + d.getDate()
+  const sp = SPRING[y]
+  if (sp) {
+    const off = Math.round((new Date(y, d.getMonth(), d.getDate(), 12).getTime() - new Date(y, sp[0] - 1, sp[1], 12).getTime()) / 86400000)
+    if (off === -1) return 'springEve'
+    if (off >= 0 && off <= 2) return 'spring'
+  }
+  const mo = MOON[y]
+  if (mo && md === mo[0] * 100 + mo[1]) return 'moon'
+  return md === 1224 || md === 1225 ? 'xmas' : md === 1231 ? 'yearEnd' : md === 101 ? 'newYear' : md === 214 ? 'valentine' : ''
+}
+// what drifts past her: the festival's own, else snow around the turn of the year and petals in early spring
+const fxOf = (ms: number): Fx => {
+  const f = FEST_FX[festOf(ms)]
+  if (f) return f
+  const d = new Date(ms)
+  const md = (d.getMonth() + 1) * 100 + d.getDate()
+  return md >= 1220 || md <= 103 ? 'snow' : md >= 325 && md <= 410 ? 'petals' : ''
+}
 const stageOf = (lvl: number) => (lvl <= 6 ? 0 : lvl <= 13 ? 1 : 2)
 
 // ---- lines: T[category][stage] ----
@@ -315,6 +360,46 @@ const T: Record<string, string[][]> = {
     ['休息结束，请主人继续。', '五分钟到了，精神恢复了吗？'],
     ['休息完毕！满血复活了吗～', '时间到啦，继续加油！'],
     ['歇够了吗？那我们继续吧。', '充好电了的话，我们再来一轮？'],
+  ],
+  bondUp: [
+    ['羁绊加深到 {n} 级，感谢主人。'],
+    ['羁绊 {n} 级！我们是最好的搭档～'],
+    ['羁绊 {n} 级了。往后的日子，也请一直在一起。', '羁绊 {n} 级……满级之后，每一天也都算数。'],
+  ],
+  fest_xmas: [
+    ['圣诞快乐，主人。愿您今日平安喜乐。', '主人，圣诞的热饮已经备好了。'],
+    ['圣诞快乐～礼物我可是准备好啦！', '叮叮当～今天也要开开心心的！'],
+    ['圣诞快乐。能和你一起过，就是我的礼物。', '外面冷，靠近一点。圣诞快乐。'],
+  ],
+  fest_yearEnd: [
+    ['今日是一年的最后一天，感谢主人的关照。', '主人，这一年辛苦了。'],
+    ['今年最后一天啦，一起倒数吧！', '这一年我们干了好多活，给自己鼓鼓掌～'],
+    ['谢谢你陪我走完这一年，明年也请多指教。', '今年的最后一天，也有你在。'],
+  ],
+  fest_newYear: [
+    ['新年快乐，主人。新的一年也请多多指教。', '元旦安康，主人。'],
+    ['新年快乐！今年也要一起冲呀～', '新的一年，第一个祝福给你！'],
+    ['新年快乐。今年也想一直陪着你。', '新的一年，也请让我留在你身边。'],
+  ],
+  fest_springEve: [
+    ['除夕安康，主人。年夜饭请务必好好享用。', '今晚守岁，我会陪在您身边。'],
+    ['除夕啦！快去吃年夜饭，活儿我看着～', '过年咯～今天不许太拼哦！'],
+    ['除夕快乐。今晚好好吃饭，好好陪陪家里人。', '又一年了，能和你一起过年真好。'],
+  ],
+  fest_spring: [
+    ['新春吉祥，主人。恭祝万事顺遂。', '给主人拜年了，祝您身体安康。'],
+    ['过年好！红包拿来～开玩笑的啦！', '新春快乐！今年也要大吉大利～'],
+    ['新年好呀，愿你今年平平安安。', '过年了，别忙太久，歇一歇吧。'],
+  ],
+  fest_valentine: [
+    ['主人，今日备了一份巧克力，请笑纳。', '愿主人今日心情愉快。'],
+    ['巧克力给你！是……是顺手做的啦！', '今天的空气都是甜的～'],
+    ['今天的巧克力，是特意为你做的。', '有你在，每天都很甜。'],
+  ],
+  fest_moon: [
+    ['中秋安康，主人。月饼已经备好。', '今夜月色很好，请主人抽空看看。'],
+    ['中秋快乐！你吃什么馅的月饼？', '今晚的月亮又大又圆，快去看！'],
+    ['中秋快乐。想和你一起看月亮。', '月亮很圆，愿你也事事圆满。'],
   ],
   summary: [
     ['以上是今日的工作报告，辛苦了。', '今天也请好好休息，主人。'],
@@ -496,7 +581,7 @@ function locked<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 // ---- achievements ----
-type Ctx = { s: Stats; k: Streak; lvl: number; today: Today; have: string[] }
+type Ctx = { s: Stats; k: Streak; lvl: number; bond: number; today: Today; have: string[] }
 // cur >= goal unlocks it; `rw` is the affection it gives (by difficulty); a hidden one shows as ??? until it is unlocked
 type Ach = { id: string; g: string; name: string; desc: string; rw: number; goal: number; cur: (c: Ctx) => number; hid?: boolean }
 const GROUPS = [
@@ -515,23 +600,31 @@ const ACHS: Ach[] = [
   A('t500', 'chat', '得力助手', '累计完成 500 轮', 5, 500, c => c.s.turns),
   A('t1000', 'chat', '千锤百炼', '累计完成 1000 轮', 8, 1000, c => c.s.turns),
   A('t3000', 'chat', '身经百战', '累计完成 3000 轮', 12, 3000, c => c.s.turns),
+  A('t5000', 'chat', '形影不离', '累计完成 5000 轮', 3, 5000, c => c.s.turns),
+  A('t10000', 'chat', '万里同行', '累计完成 10000 轮', 3, 10000, c => c.s.turns),
   A('day50', 'chat', '忙碌的一天', '一天内完成 50 轮', 5, 50, c => c.today.turns),
   A('busy10', 'chat', '精力旺盛', '累计 10 天，每天对话达到 30 轮', 4, 10, c => c.s.busyDays),
   A('tool1k', 'chat', '工具达人', '累计 1000 次工具调用', 4, 1000, c => c.s.tools),
   A('tool5k', 'chat', '工具大师', '累计 5000 次工具调用', 8, 5000, c => c.s.tools),
+  A('tool50k', 'chat', '工具宗师', '累计 5 万次工具调用', 2, 50000, c => c.s.tools),
+  A('tool500k', 'chat', '千手观音', '累计 50 万次工具调用', 3, 500000, c => c.s.tools),
   A('str3', 'bond', '三天之约', '连续 3 天打开', 3, 3, c => c.k.max),
   A('str7', 'bond', '一周陪伴', '连续 7 天打开', 5, 7, c => c.k.max),
   A('str14', 'bond', '两周相伴', '连续 14 天打开', 6, 14, c => c.k.max),
   A('str30', 'bond', '满月之约', '连续 30 天打开', 10, 30, c => c.k.max),
+  A('str60', 'bond', '双月同辉', '连续 60 天打开', 3, 60, c => c.k.max),
   A('str100', 'bond', '百日相伴', '连续 100 天打开', 20, 100, c => c.k.max),
   A('lv5', 'love', '渐入佳境', '好感度达到 Lv.5', 3, 5, c => c.lvl),
   A('lv7', 'love', '不再生分', '好感度达到 Lv.7（成为朋友）', 4, 7, c => c.lvl),
   A('lv10', 'love', '亲密无间', '好感度达到 Lv.10', 5, 10, c => c.lvl),
   A('lv14', 'love', '成为家人', '好感度达到 Lv.14（成为家人）', 6, 14, c => c.lvl),
   A('lv20', 'love', '心意相通', '好感度达到 Lv.20（满级）', 0, 20, c => c.lvl),
+  A('bond1', 'love', '羁绊初结', '满级之后，羁绊达到 1 级', 0, 1, c => c.bond),
+  A('bond10', 'love', '羁绊深厚', '羁绊达到 10 级', 0, 10, c => c.bond),
   A('pat50', 'play', '摸头爱好者', '摸头 50 次', 3, 50, c => c.s.pats),
   A('pat200', 'play', '摸头大师', '摸头 200 次', 6, 200, c => c.s.pats),
   A('pat500', 'play', '摸头宗师', '摸头 500 次', 10, 500, c => c.s.pats),
+  A('pat1000', 'play', '千次温柔', '摸头 1000 次', 2, 1000, c => c.s.pats),
   A('poke50', 'play', '戳戳乐', '戳一下 50 次', 3, 50, c => c.s.pokes),
   A('foc1', 'focus', '初次专注', '完成 1 个番茄钟', 2, 1, c => c.s.focus),
   A('foc10', 'focus', '专注达人', '完成 10 个番茄钟', 5, 10, c => c.s.focus),
@@ -541,11 +634,14 @@ const ACHS: Ach[] = [
   A('owl', 'misc', '夜猫子', '在凌晨 0 到 5 点完成一轮', 3, 1, c => c.s.night),
   A('long', 'misc', '持久战', '一轮任务超过 10 分钟', 4, 10, c => Math.floor(c.s.longest / 60000)),
   A('long30', 'misc', '马拉松', '一轮任务超过 30 分钟', 8, 30, c => Math.floor(c.s.longest / 60000)),
+  A('long180', 'misc', '铁人三项', '一轮任务超过 3 小时', 2, 180, c => Math.floor(c.s.longest / 60000)),
   A('cmp1', 'misc', '轻装上阵', '压缩一次上下文', 2, 1, c => c.s.compacts),
   A('cmp10', 'misc', '整理大师', '压缩 10 次上下文', 6, 10, c => c.s.compacts),
+  A('cmp100', 'misc', '断舍离', '压缩 100 次上下文', 2, 100, c => c.s.compacts),
   A('recover', 'misc', '雨过天晴', '她担心的时候，成功完成一轮对话 10 次', 4, 10, c => c.s.recoveries),
   A('peak', 'misc', '极限操作', '5 小时额度用到 95% 以上', 5, 1, c => c.s.peak),
   A('ag10', 'misc', '派遣官', '累计派出 10 个助手（子 agent）', 2, 10, c => c.s.agentsMade),
+  A('ag1000', 'misc', '军团长', '累计派出 1000 个助手', 2, 1000, c => c.s.agentsMade),
   A('swarm5', 'misc', '小队长', '同时有 5 个助手在干活', 3, 5, c => c.s.swarm),
   A('swarm15', 'misc', '指挥官', '同时有 15 个助手在干活', 5, 15, c => c.s.swarm),
   A('err10', 'misc', '屡败屡战', '经历 10 次出错', 4, 10, c => c.s.errors),
@@ -604,30 +700,95 @@ const petSvg = (m: Sprite, img: string, asMood: boolean = false, extra: string =
   return svgMemo[key] + extra + '</svg>'
 }
 
-const barColor = (p: number) => (p >= 85 ? '#ef4444' : p >= 60 ? '#f5b400' : '#22c55e')
-const bar = (label: string, p: number | null, y: number, faded: boolean) => {
-  const w = 170
+const FONT = `font-family="Consolas,Menlo,monospace"`
+const FONT_CN = `font-family="Microsoft YaHei,PingFang SC,sans-serif"`
+// the fill runs from a light to a full tone; calm, getting full, nearly full
+const barTone = (p: number) => (p >= 85 ? 'r' : p >= 60 ? 'y' : 'g')
+const TONES: string[][] = [['g', '#6ee7a0', '#22a559'], ['y', '#fcd970', '#eda100'], ['r', '#fb8a8a', '#e5383b']]
+const toneDefs = `<defs>${TONES.map(t => `<linearGradient id="pet-${t[0]}" x1="0" x2="1" y1="0" y2="0"><stop offset="0" stop-color="${t[1]}"/><stop offset="1" stop-color="${t[2]}"/></linearGradient>`).join('')}</defs>`
+const BAR_W = 128
+// `note` is the small print after the percentage; `mark` draws a thin line at that percentage
+const bar = (label: string, p: number | null, y: number, faded: boolean, note: string = '', mark: number = 0) => {
   const f = p === null ? 0 : Math.max(0, Math.min(100, p))
   const txt = p === null ? '--' : `${p % 1 === 0 ? p : p.toFixed(1)}%`
+  const w = Math.max(12, (BAR_W * f) / 100)
+  const x = 34 + BAR_W + 8
   return (
-    `<text x="0" y="${y + 10}" font-family="Consolas,Menlo,monospace" font-size="12" font-weight="600" fill="#8e8e93">${label}</text>` +
-    `<rect x="34" y="${y}" width="${w}" height="12" rx="6" fill="#888" fill-opacity="0.3"/>` +
-    (f > 0 ? `<rect x="34" y="${y}" width="${Math.max(12, (w * f) / 100)}" height="12" rx="6" fill="${barColor(f)}" fill-opacity="${faded ? 0.45 : 1}"/>` : '') +
-    `<text x="${34 + w + 8}" y="${y + 10}" font-family="Consolas,Menlo,monospace" font-size="12" fill="#8e8e93">${txt}</text>`
+    `<text x="0" y="${y + 10}" ${FONT} font-size="12" font-weight="600" fill="#8e8e93">${label}</text>` +
+    `<rect x="34" y="${y}" width="${BAR_W}" height="12" rx="6" fill="#888" fill-opacity="0.26"/>` +
+    (f > 0
+      ? `<g opacity="${faded ? 0.45 : 1}"><rect x="34" y="${y}" width="${w}" height="12" rx="6" fill="url(#pet-${barTone(f)})"/><rect x="38" y="${y + 2}" width="${Math.max(4, w - 8)}" height="3" rx="1.5" fill="#fff" fill-opacity="0.3"/></g>`
+      : '') +
+    (mark > 0 ? `<rect x="${34 + (BAR_W * mark) / 100}" y="${y + 1.5}" width="1.5" height="9" fill="#8e8e93" fill-opacity="0.75"/>` : '') +
+    `<text x="${x}" y="${y + 10}" ${FONT} font-size="12" fill="#8e8e93">${txt}</text>` +
+    (note && p !== null ? `<text x="${x + txt.length * 6.6 + 5}" y="${y + 10}" ${FONT_CN} font-size="10" fill="#8e8e93" fill-opacity="0.85">${note}</text>` : '')
   )
 }
+type BarsIn = { c: number | null; cn: string; f5: number | null; n5: string; f7: number | null; n7: string; faded: boolean; skip5: boolean }
 let barsKey = ''
 let barsOut = ''
-const barsSvg = (c: number | null, f5: number | null, f7: number | null, faded: boolean) => {
-  const key = `${c}|${f5}|${f7}|${faded}`
+const barsSvg = (v: BarsIn) => {
+  const key = JSON.stringify(v)
   if (key !== barsKey) {
     barsKey = key
-    barsOut = barsRaw(c, f5, f7, faded)
+    barsOut = barsRaw(v)
   }
   return barsOut
 }
-const barsRaw = (c: number | null, f5: number | null, f7: number | null, faded: boolean) =>
-  `<svg xmlns="http://www.w3.org/2000/svg" width="262" height="64" viewBox="0 0 262 64">${bar('CTX', c, 4, false)}${bar('5H', f5, 26, faded)}${bar('7D', f7, 48, faded)}</svg>`
+const barsRaw = (v: BarsIn) => {
+  const ys = v.skip5 ? [14, 0, 38] : [4, 26, 48]
+  const ctxBar = bar('CTX', v.c, ys[0], false, v.cn, COMPACT_BTN_AT)      // (the mark: from here on the compact button is offered)
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="262" height="64" viewBox="0 0 262 64">${toneDefs}${ctxBar}${v.skip5 ? '' : bar('5H', v.f5, ys[1], v.faded, v.n5)}${bar('7D', v.f7, ys[2], v.faded, v.n7)}</svg>`
+}
+
+// 84000 -> '8.4', 214040 -> '21', 700000 -> '70' (in units of 10,000)
+const wan = (n: number) => (n < 100000 ? String(Math.round(n / 1000) / 10) : String(Math.floor(n / 10000)))
+const ctxText = (tokens: unknown, size: number) => (typeof tokens === 'number' && size > 0 ? `${wan(tokens)}/${Math.round(size / 1000) / 10}万` : '')
+
+// ---- what drifts past her on some days ----
+// Drawn by the picture itself (SMIL), a handful of small shapes, so it costs no redraw. x, size, seconds, delay.
+const DRIFT: number[][] = [[14, 5, 7.5, 0], [48, 3.5, 9, 3.1], [84, 4.5, 8.2, 5.7], [120, 3.5, 9.6, 1.4], [152, 5, 7.9, 4.2], [184, 4, 8.8, 6.5]]
+const SPARK: number[][] = [[16, 30, 7], [186, 46, 8], [30, 112, 5], [178, 128, 6], [12, 186, 6], [192, 196, 5]]
+const fxMemo: Record<string, string> = {}
+const fxLayer = (fx: string) => {
+  if (fxMemo[fx] !== undefined) return fxMemo[fx]
+  let out = ''
+  if (fx === 'gold') {
+    out = SPARK.map(([x, y, r], i) =>
+      `<path transform="translate(${x} ${y})" d="M0 ${-r}L${r * 0.28} ${-r * 0.28}L${r} 0L${r * 0.28} ${r * 0.28}L0 ${r}L${-r * 0.28} ${r * 0.28}L${-r} 0L${-r * 0.28} ${-r * 0.28}Z" fill="${i % 2 ? '#f87171' : '#fbbf24'}" opacity="0"><animate attributeName="opacity" values="0;1;0;0" keyTimes="0;0.25;0.5;1" dur="3.6s" begin="${-i * 0.6}s" repeatCount="indefinite"/></path>`).join('')
+  } else if (fx === 'snow' || fx === 'petals' || fx === 'hearts') {
+    out = DRIFT.map(([x, r, sec, at], i) => {
+      const up = fx === 'hearts'
+      const sway = i % 2 ? 10 : -10
+      const shape =
+        fx === 'snow' ? `<circle r="${r}" fill="#d6ebff" stroke="#8fb8de" stroke-width="0.8"/>`
+        : fx === 'petals' ? `<ellipse rx="${r + 1.5}" ry="${r * 0.6}" fill="#f9a8c4" transform="rotate(${i * 35})"/>`
+        : `<path transform="scale(${r / 5})" d="M0 5C-9 -1 -5 -7 0 -3C5 -7 9 -1 0 5Z" fill="#f4587a"/>`
+      const ys = up ? [230, 110, -12] : [-12, 110, 230]
+      return `<g opacity="0.9"><animateTransform attributeName="transform" type="translate" values="${x} ${ys[0]};${x + sway} ${ys[1]};${x} ${ys[2]}" dur="${sec}s" begin="${-at}s" repeatCount="indefinite"/>${shape}</g>`
+    }).join('')
+  }
+  fxMemo[fx] = out
+  return out
+}
+
+// ---- the last seven days, for the summary panel ----
+const WEEKDAYS = '日一二三四五六'
+type WeekRow = { label: string; turns: number; tools: number; now: boolean }
+const weekSvg = (rows: WeekRow[]) => {
+  const top = Math.max(1, ...rows.map(r => r.turns))
+  const bars = rows.map((r, i) => {
+    const x = 6 + i * 42
+    const h = r.turns > 0 ? Math.max(5, Math.round((44 * r.turns) / top)) : 2
+    const fill = r.turns > 0 ? 'url(#pet-week)' : '#888'
+    return (
+      `<rect x="${x}" y="${62 - h}" width="26" height="${h}" rx="${r.turns > 0 ? 4 : 1}" fill="${fill}" fill-opacity="${r.turns === 0 ? 0.35 : r.now ? 1 : 0.6}"/>` +
+      (r.turns > 0 ? `<text x="${x + 13}" y="${57 - h}" text-anchor="middle" ${FONT} font-size="11" fill="#8e8e93">${r.turns}</text>` : '') +
+      `<text x="${x + 13}" y="77" text-anchor="middle" ${FONT_CN} font-size="11" font-weight="${r.now ? 700 : 400}" fill="${r.now ? '#f97316' : '#8e8e93'}">${r.label}</text>`
+    )
+  })
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="300" height="84" viewBox="0 0 300 84"><defs><linearGradient id="pet-week" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#fdba74"/><stop offset="1" stop-color="#f97316"/></linearGradient></defs>${bars.join('')}</svg>`
+}
 
 const dayOf = (ms: number) => {
   const d = new Date(ms)
@@ -696,7 +857,7 @@ async function checkAchLocked($: any) {
   let have = known
   const fresh: Ach[] = []
   for (let round = 0; round < 5; round++) {
-    const c: Ctx = { s, k, lvl, today: td, have }
+    const c: Ctx = { s, k, lvl, bond: bondOf(aff), today: td, have }
     const next = ACHS.filter(a => !have.includes(a.id) && a.cur(c) >= a.goal)
     if (!next.length) break
     fresh.push(...next)
@@ -747,8 +908,38 @@ async function addAffection($: any, n: number, check: boolean = true) {
     const line = say('levelUp', l1, l1, { l: l1 })
     $.ui.toast(line, { timeoutMs: LONG_TOAST_MS })
     await flash($, line, ('up' + stageOf(l1)) as Sprite, LEVEL_UP_MS)
+  } else if (bondOf(after) > bondOf(before)) {
+    await feel($, 'happy')
+    const line = say('bondUp', l1, bondOf(after), { n: bondOf(after) })
+    $.ui.toast(line, { timeoutMs: LONG_TOAST_MS })
+    await flash($, line, 'up2', LEVEL_UP_MS)
   }
   if (check) await checkAch($)
+}
+
+// The days before today, for the chart in the summary: a day is put away when the first thing of a later day is counted.
+const HISTORY_DAYS = 30
+const normHistory = (x: unknown): DayRec[] =>
+  (Array.isArray(x) ? x : [])
+    .filter((r: any) => r && typeof r.d === 'string' && /^\d+-\d+-\d+$/.test(r.d))
+    .map((r: any) => ({ d: r.d as string, turns: Math.max(0, num(r.turns)), tools: Math.max(0, num(r.tools)), focus: Math.max(0, num(r.focus)) }))
+    .slice(-HISTORY_DAYS)
+async function keepDayLocked($: any, t: Today) {
+  const old = normHistory(await $.store.get('days'))
+  if (old.some(r => r.d === t.d)) return      // another conversation has put it away already
+  const days = normHistory(old.concat([{ d: t.d, turns: num(t.turns), tools: num(t.tools), focus: num(t.focus) }]))
+  await $.store.set('days', days)
+  await update($, history, () => days)
+}
+const ACH_PER_PAGE = 5
+// the panel reads the store again when it opens: another conversation may have put a day away meanwhile
+async function toggleSum($: any) {
+  await quietly(async () => {
+    const days = normHistory(await $.store.get('days'))
+    await update($, history, () => days)
+  })
+  await update($, showAch, () => false)
+  await update($, showSum, v => !v)
 }
 
 // today's counters (reset by themselves when the date changes), kept between runs
@@ -756,6 +947,7 @@ async function bumpTodayLocked($: any, turns: number, tools: number, pats: numbe
   const now = await $.clock.now()
   const day = dayOf(now)
   const st = (await $.store.get('today')) as Today | undefined
+  if (st && st.d && st.d !== day && num(st.turns) + num(st.tools) > 0) await keepDayLocked($, st)
   let t: Today = st && st.d === day ? normToday(st, st.d) : normToday(await read($, today), (await read($, today)).d)
   if (t.d !== day) t = emptyToday(day)
   t = { d: t.d, turns: t.turns + turns, tools: t.tools + tools, pats: t.pats + pats, focus: t.focus + focus, rests: t.rests + rests, pts: Math.round((t.pts + pts) * 10) / 10 }
@@ -908,6 +1100,51 @@ async function react($: any, kind: 'pat' | 'poke') {
   $.clock.after(REACT_FOR_MS, async () => {
     if ((await read($, reactToken)) === token) await update($, reactKind, () => 'none' as ReactKind)
   })
+}
+
+// The window the context is measured against: the person's own auto-compact window when one is set (settings, per model or for all, or the
+// environment), else the model's. The engine settles which one counts, and 'summary' is a local estimate that sends no request.
+const WINDOW_FRESH_MS = 10 * 1000      // a busy turn measures after every response: do not ask each time
+let win = { size: 0, own: false, model: 0, at: 0 }
+async function contextWindow($: any, model: number, force: boolean): Promise<number> {
+  const now = await $.clock.now()
+  if (!force && win.size > 0 && win.model === model && Math.abs(now - win.at) < WINDOW_FRESH_MS) return win.size
+  try {
+    const b = (await $.session.usage({ breakdown: 'summary' }))?.context?.breakdown
+    const size = num(b?.rawMaxTokens)
+    if (size > 0) win = { size, own: b.autocompactSource !== 'auto', model, at: now }
+    else win = { size: model, own: false, model, at: now }
+  } catch (err) {
+    if (win.model !== model || win.size <= 0) win = { size: model, own: false, model, at: now }      // no answer: keep the last one known for this model
+  }
+  return win.size
+}
+// the fill in percent of that window; the engine's own figure (of the model's window) when there is no token count
+async function contextPercent($: any, c: { tokens?: number; window: number; percent?: number }, force: boolean): Promise<number | null> {
+  const size = await contextWindow($, num(c.window), force)
+  if (typeof c.tokens !== 'number' || size <= 0) return c.percent ?? null
+  return Math.min(100, Math.round((c.tokens / size) * 100))
+}
+async function noteContext($: any, tokens: unknown) {
+  const note = ctxText(tokens, win.size)
+  if ((await read($, ctxNote)) !== note) await update($, ctxNote, () => note)
+}
+// asks again right away: after a reload (the figure kept from before may have been worked out another way) and for /pet version
+async function refreshContext($: any): Promise<boolean> {
+  const c = (await $.session.usage())?.context
+  if (!c) return false
+  const p = await contextPercent($, c, true)
+  if (p !== null && (await read($, ctx)) !== p) await update($, ctx, () => p)
+  if (p !== null) await noteContext($, c.tokens)
+  return true
+}
+async function windowText($: any): Promise<string> {
+  try {
+    if (!(await refreshContext($))) return ''
+    return win.size > 0 ? ` · 上下文窗口 ${Math.round(win.size / 1000) / 10} 万${win.own ? '（你设置的）' : '（模型上限）'}` : ''
+  } catch (err) {
+    return ''
+  }
 }
 
 // A usage warning appears once when the value crosses its limit, and can be dismissed; it is armed again when the value falls clearly below.
@@ -1116,7 +1353,8 @@ async function dailyCheck($: any, now: number, settleMs: number = 0): Promise<st
   if (!nk) return null      // another step in this conversation counted today first
   const n = nk.n
   const lvl = levelOf(await read($, affection))
-  let text = helloText(lvl, new Date(now).getHours())
+  const fest = festOf(now)
+  let text = fest ? say('fest_' + fest, lvl, now / 1000) : helloText(lvl, new Date(now).getHours())
   if (n >= 2) text += ' ' + say('streakLine', lvl, 0, { n })
   $.ui.toast(text)
   await addAffection($, 3 + Math.min(n - 1, 5))
@@ -1145,6 +1383,7 @@ async function migrateModelLocked($: any) {
 }
 
 async function restoreSaved($: any) {
+  await quietly(() => refreshContext($))
   try {
     await quietly(() => locked(() => migrateModelLocked($)))      // (it fails alone: the rest of the restore goes on)
     const a = num(await $.store.get('affection'))
@@ -1156,6 +1395,7 @@ async function restoreSaved($: any) {
     const sk = (await $.store.get('streak')) as Streak | undefined
     if (sk) await update($, streak, () => sk)
     const saved = (await $.store.get('limits')) as { five?: { p: number; r?: string }; seven?: { p: number; r?: string } } | undefined
+    if (saved?.seven && !saved.five) await update($, noFive, () => true)
     const now0 = await $.clock.now()
     const alive = (x?: { p: number; r?: string }) => (x && x.r && Date.parse(x.r) > now0 ? x : null)
     const s5 = alive(saved?.five)
@@ -1172,6 +1412,8 @@ async function restoreSaved($: any) {
       await update($, cacheHit, () => ch)
       await update($, cacheOld, () => true)
     }
+    const days = normHistory(await $.store.get('days'))
+    await update($, history, () => days)
     const td = (await $.store.get('today')) as Today | undefined
     if (td && td.d === dayOf(now0)) await update($, today, () => normToday(td, td.d))
 
@@ -1188,7 +1430,7 @@ async function restoreSaved($: any) {
 // declared once, when the session starts
 async function registerDemo($: any) {
   try {
-    await $.command.register({ name: 'pet', description: '演示桌宠的提醒和姿势', argumentHint: '[long|rest|ach|hello|focus|break|compact|warn|level|mood|read|search|web|edit|run|agent|wlong|swarm|watch|start|cancel|version]' })
+    await $.command.register({ name: 'pet', description: '演示桌宠的提醒和姿势', argumentHint: '[long|rest|ach|hello|focus|break|compact|warn|level|bond|mood|fest|read|search|web|edit|run|agent|wlong|swarm|watch|start|cancel|version]' })
   } catch (err) {
     // the demo command is optional
   }
@@ -1234,6 +1476,20 @@ async function demo($: any, what: string): Promise<string> {
     await flash($, line, ('up' + stageOf(n)) as Sprite, LEVEL_UP_MS)
     return '演示：升到 Lv.' + n + '（用法：/pet level 7 可以看别的等级的姿势）'
   }
+  if (what === 'bond') {
+    const n = Math.max(1, bondOf(await read($, affection)))
+    const line = say('bondUp', MAX_LEVEL, n, { n })
+    $.ui.toast(line, { timeoutMs: LONG_TOAST_MS })
+    await flash($, line, 'up2', LEVEL_UP_MS)
+    return '演示：羁绊升级'
+  }
+  if (what === 'fest' || what.startsWith('fest ')) {
+    const fx = what.slice(4).trim() || 'snow'
+    if (!FX_NAMES.includes(fx)) return '用法：/pet fest snow | petals | gold | hearts（飘雪、花瓣、金光、爱心，演示 1 分钟）'
+    await update($, festDemo, () => fx)
+    $.clock.after(60000, async () => { await update($, festDemo, v => (v === fx ? '' : v)) })
+    return '演示：节日效果「' + fx + '」1 分钟（平时只在节日和换季的日子出现）'
+  }
   if (what === 'start' || what === 'cancel') {
     const line = say(what === 'start' ? 'focusStart' : 'focusCancel', lvl, now / 1000)
     await flash($, line, what === 'start' ? 'start' : 'giveup')
@@ -1258,7 +1514,7 @@ async function demo($: any, what: string): Promise<string> {
     await update($, moodUntil, () => moodDemoUntil)
     return '演示：心情「' + name + '」2 分钟（只是演示，不计入任何统计）'
   }
-  if (what === 'version') return '桌宠 ' + BUILD_INFO
+  if (what === 'version') return '桌宠 ' + BUILD_INFO + (lastFit.cols > 0 ? ` · 宽 ${lastFit.cols} 格（右栏需要 ${lastFit.need} 格）、高 ${lastFit.rows} 行` : '') + (await windowText($))
   if (what === 'break') {
     const end = now + 60000
     demoBreakEnd = end
@@ -1296,7 +1552,7 @@ async function demo($: any, what: string): Promise<string> {
     await flash($, say('workLong', lvl, now / 1000, { d: fmtDur(192 * 60000) }), 'work', 20000)
     return '演示：长时间工作中的台词（20 秒）'
   }
-  return '用法：/pet long | rest | ach | hello | focus | break | compact | warn | level | mood | read | search | web | edit | run | agent | wlong | swarm | watch | start | cancel | version（只是演示，不计入任何统计）'
+  return '用法：/pet long | rest | ach | hello | focus | break | compact | warn | level | bond | mood | fest | read | search | web | edit | run | agent | wlong | swarm | watch | start | cancel | version（只是演示，不计入任何统计）'
 }
 
 export const register: Register = on => {
@@ -1543,14 +1799,17 @@ export const register: Register = on => {
   on('session.measure', async ($, e, next) => {
     const f = (k: string) => e.rateLimits.find(r => r.kind === k)
     if (e.changed.includes('context')) {
-      const cp = e.context.percent ?? null
+      const cp = await contextPercent($, e.context, false)
       if ((await read($, ctx)) !== cp) await update($, ctx, () => cp)
-      await checkWarn($, 'ctx', e.context.percent ?? null, WARN_CTX)
+      await noteContext($, e.context.tokens)
+      await checkWarn($, 'ctx', cp, WARN_CTX)
     }
     if (e.changed.includes('cost') && e.cost && (await read($, cost)) !== e.cost.usd) await update($, cost, () => e.cost!.usd)
     if (e.changed.includes('rateLimits')) {
       const f5 = f('five_hour')
       const f7 = f('seven_day')
+      const no5 = !f5 && !!f7
+      if ((await read($, noFive)) !== no5) await update($, noFive, () => no5)
       const n5 = f5 ? f5.percentUsed : null
       const n7 = f7 ? f7.percentUsed : null
       const r5 = f5 && f5.resetsAt ? f5.resetsAt : null
@@ -1582,6 +1841,7 @@ export const register: Register = on => {
       await read($, ctx), await read($, five), await read($, seven),
     ]
     const faded = await read($, stale)
+    const skip5 = await read($, noFive)
     const lvl = levelOf(aff)
 
     if (hidden) {
@@ -1654,9 +1914,10 @@ export const register: Register = on => {
     const focusLeft = fe > 0 ? Math.max(1, Math.ceil((fe - now) / 60000)) : 0
     const nextAt = lvl >= MAX_LEVEL ? 0 : THRESH[lvl]
 
-    const heartText = lvl >= MAX_LEVEL ? `♥ Lv.${lvl} MAX` : `♥ Lv.${lvl} · ${Math.floor(aff)}/${nextAt}`
+    const bond = bondOf(aff)
+    const heartText = lvl >= MAX_LEVEL ? (bond > 0 ? `♥ Lv.${lvl} ✦${bond}` : `♥ Lv.${lvl} MAX`) : `♥ Lv.${lvl} · ${Math.floor(aff)}/${nextAt}`
     const gone = sameDay ? td : emptyToday()
-    const achCtx: Ctx = { s: normStats(stt), k: sk, lvl, today: gone, have }
+    const achCtx: Ctx = { s: normStats(stt), k: sk, lvl, bond: bondOf(aff), today: gone, have }
 
     // only the plain idle state takes on a mood: working, thinking, reactions, reminders, warnings and the timers keep their own face and line
     let asMood = false
@@ -1667,14 +1928,19 @@ export const register: Register = on => {
         asMood = true
         line = say('idle_' + mood, lvl, Math.floor(t / 1000))
       }
+      // on a festival about every other quiet line is about it (not while she is happy, worried or sleepy for a reason of her own)
+      const fest = festOf(now)
+      if (fest && (mood === 'calm' || mood === 'excited') && Math.floor(t / 1000) % 2 === 0) line = say('fest_' + fest, lvl, Math.floor(t / 2000))
     }
-    const sumLabel = `今日 ${gone.turns} 轮·${gone.tools} 工具·${gone.focus} 番茄 ${sum ? '▾' : '▸'}`
+    const sumLabel = `今日 ${gone.turns} 轮·${shortCount(gone.tools)} 工具${gone.focus > 0 ? `·${gone.focus} 番茄` : ''} ${sum ? '▾' : '▸'}`
     const rowLabels = ['摸摸头', '戳一下'].concat(
       be > 0 ? [] : fe > 0 ? [`放弃 · 剩${focusLeft}分`] : ['专注 25 分钟'],
       c !== null && c >= COMPACT_BTN_AT && m !== 'compact' ? ['压缩上下文'] : [],
       be > 0 ? [`结束休息 · 剩${breakLeft}分`] : [], due ? ['知道啦'] : [], warn && !due ? ['知道啦'] : [], ['隐藏'])
-    const narrow = e.props.bodyColumns < NARROW_COLS + Math.max(0, sumLabel.length - SUM_LABEL_BASE) + Math.max(0, rowCost(rowLabels) - ROW_BASE_COST)      // the right-hand columns do not fit: their two buttons go into the button row
-    const sumBtn = <Button key="sum" label={sumLabel} plain dimColor onPress={() => { update($, showSum, v => !v); update($, showAch, () => false) }} />
+    const need = NARROW_COLS + Math.max(-SUM_LABEL_GAIN, sumLabel.length - SUM_LABEL_BASE) + Math.max(0, rowCost(rowLabels) - ROW_BASE_COST)
+    if (e.surface === 'desktop') lastFit = { cols: e.props.bodyColumns, need, rows: num(e.props.maxRows) }
+    const narrow = e.props.bodyColumns < need      // the right-hand columns do not fit: their two buttons go into the button row
+    const sumBtn = <Button key="sum" label={sumLabel} plain dimColor onPress={() => toggleSum($)} />
     const achBtn = <Button key="ach" label={`成就 ${have.filter(id => ACHS.some(a => a.id === id)).length}/${ACHS.length} ${open ? '▾' : '▸'}`} plain dimColor onPress={() => { update($, showAch, v => !v); update($, showSum, () => false) }} />
     const btnRow = (
       <Box flexDirection="row" columnGap={e.surface === 'desktop' ? 1 : 2} rowGap={0} flexWrap={e.surface === 'desktop' && !narrow ? 'nowrap' : 'wrap'}>
@@ -1694,33 +1960,81 @@ export const register: Register = on => {
         <Button key="hide" label="隐藏" plain dimColor onPress={() => update($, isHidden, () => true)} />
       </Box>
     )
+    const past = await read($, history)
+    const week: WeekRow[] = [6, 5, 4, 3, 2, 1, 0].map(n => {
+      const d = daysBack(now, n)
+      const r = n === 0 ? gone : past.find(x => x.d === d)
+      return { label: n === 0 ? '今天' : '周' + WEEKDAYS[weekdayBack(now, n)], turns: r ? r.turns : 0, tools: r ? r.tools : 0, now: n === 0 }
+    })
+    const weekTurns = week.reduce((n, r) => n + r.turns, 0)
+    const weekTools = week.reduce((n, r) => n + r.tools, 0)
+    const weekDays = week.filter(r => r.turns > 0).length
+    const all = normStats(stt)
+    const bondLine = lvl >= MAX_LEVEL
+      ? `好感度 Lv.${lvl}（满级）　羁绊 ${bond} 级，再 ${Math.ceil(THRESH[MAX_LEVEL - 1] + (bond + 1) * BOND_STEP - aff)} 点升级`
+      : `好感度 Lv.${lvl}，再 ${Math.ceil(nextAt - aff)} 点升级`
+    // The band has room for about eleven rows beside the picture's five, and the desktop does not scroll it with the wheel: every page of a panel
+    // stays within seven.
+    const tab = await read($, sumTab)
+    const page = await read($, achPage)
+    const tabBtn = (id: SumTab, label: string) => <Button key={'st-' + id} label={`${tab === id ? '▾' : '▸'} ${label}`} plain dimColor={tab !== id} onPress={() => update($, sumTab, () => id)} />
     const sumPanel = sum ? (
       <Box flexDirection="column" paddingX={2}>
-        <Text>{`今日小结　${say('summary', lvl, Math.floor(now / 86400000))}`}</Text>
-        <Text dimColor>{`· 对话 ${gone.turns} 轮，调用工具 ${gone.tools} 次`}</Text>
-        <Text dimColor>{`· 番茄钟 ${gone.focus} 个（专注 ${gone.focus * 25} 分钟）　摸摸头 ${gone.pats} 次`}</Text>
-        <Text dimColor>{`· 连续使用 ${sk.n} 天（最长 ${sk.max} 天）　好感度 Lv.${lvl}`}</Text>
-        <Text dimColor>{`· 今日心意 +${Math.round(gone.pts * 10) / 10}（每天最多：对话 25，摸头 5，番茄钟 8，完整休息 4，签到另算）`}</Text>
-        <Text dimColor>{`· 累计 ${stt.turns} 轮 · ${stt.tools} 工具 · ${stt.focus} 番茄 · 最长一次任务 ${Math.round(stt.longest / 60000)} 分钟`}</Text>
+        <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap={0}>
+          {tabBtn('today', '今日小结')}
+          {tabBtn('week', '近 7 天')}
+          {tabBtn('all', '一路走来')}
+        </Box>
+        {tab === 'today' ? (
+          <Box flexDirection="column">
+            <Text>{say('summary', lvl, Math.floor(now / 86400000))}</Text>
+            <Text dimColor>{`· 对话 ${gone.turns} 轮，调用工具 ${gone.tools} 次${gone.turns > 0 ? `（平均每轮 ${Math.round(gone.tools / gone.turns)} 次）` : ''}`}</Text>
+            <Text dimColor>{`· 番茄钟 ${gone.focus} 个（专注 ${gone.focus * 25} 分钟）　摸摸头 ${gone.pats} 次`}</Text>
+            <Text dimColor>{`· 今日心意 +${Math.round(gone.pts * 10) / 10}（每天最多：对话 25，摸头 5，番茄钟 8，完整休息 4；签到和成就另算）`}</Text>
+          </Box>
+        ) : null}
+        {tab === 'week' ? (
+          <Box flexDirection="column">
+            <Text>{`共 ${weekTurns} 轮 · ${shortCount(weekTools)} 次工具 · 用了 ${weekDays} 天`}</Text>
+            {e.surface === 'desktop'
+              ? <Svg source={weekSvg(week)} alt="last seven days" width={300} height={84} />
+              : <Text dimColor>{'· ' + week.map(r => `${r.label} ${r.turns}`).join(' · ')}</Text>}
+          </Box>
+        ) : null}
+        {tab === 'all' ? (
+          <Box flexDirection="column">
+            <Text>{bondLine}</Text>
+            <Text dimColor>{`· 连续使用 ${sk.n} 天（最长 ${sk.max} 天）· 深夜陪伴 ${all.night} 轮`}</Text>
+            <Text dimColor>{`· 总共 ${all.turns} 轮 · 工具 ${shortCount(all.tools)} 次 · 番茄 ${all.focus} 个 · 摸摸头 ${all.pats} 次`}</Text>
+            <Text dimColor>{`· 派出助手 ${all.agentsMade} 个（最多同时 ${all.swarm} 个）· 压缩上下文 ${all.compacts} 次 · 最长一次任务 ${fmtDur(all.longest)}`}</Text>
+          </Box>
+        ) : null}
       </Box>
     ) : null
+    // the unfolded group: what is still to do first (the nearest to its goal on top), then what is done
+    const inGroup = ACHS.filter(a => a.g === og)
+    const share = (a: Ach) => (a.goal > 0 ? Math.min(1, a.cur(achCtx) / a.goal) : 0)
+    const hiddenLeft = inGroup.filter(a => a.hid && !have.includes(a.id)).length
+    const rows: { id: string; text: string; done: boolean }[] = inGroup
+      .filter(a => !a.hid && !have.includes(a.id))
+      .sort((a, b) => share(b) - share(a))
+      .map(a => ({ id: a.id, done: false, text: `· ${a.name}　${a.desc}${a.goal > 1 ? `　${Math.min(a.cur(achCtx), a.goal)}/${a.goal}` : ''}　+${a.rw}♥` }))
+      .concat(hiddenLeft > 0 ? [{ id: 'hidden-left', done: false, text: `？ 还有 ${hiddenLeft} 个隐藏成就等你发现` }] : [])
+      .concat(inGroup.filter(a => have.includes(a.id)).map(a => ({ id: a.id, done: true, text: `✓ ${a.name}　${a.desc}　+${a.rw}♥` })))
+    const pages = Math.max(1, Math.ceil(rows.length / ACH_PER_PAGE))
+    const at = page % pages
     const achPanel = open ? (
       <Box flexDirection="column" paddingX={2}>
         <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap={0}>
           {GROUPS.map(g => {
-            const all = ACHS.filter(a => a.g === g.id)
-            const got = all.filter(a => have.includes(a.id)).length
-            return <Button key={'ag-' + g.id} label={`${og === g.id ? '▾' : '▸'} ${g.name} ${got}/${all.length}`} plain dimColor={og !== g.id} onPress={() => update($, openGroup, v => (v === g.id ? '' : g.id))} />
+            const mine = ACHS.filter(a => a.g === g.id)
+            const got = mine.filter(a => have.includes(a.id)).length
+            return <Button key={'ag-' + g.id} label={`${og === g.id ? '▾' : '▸'} ${g.name} ${got}/${mine.length}`} plain dimColor={og !== g.id} onPress={() => { update($, openGroup, v => (v === g.id ? '' : g.id)); update($, achPage, () => 0) }} />
           })}
+          {og !== '' && pages > 1 ? <Button key="ach-next" label={`第 ${at + 1}/${pages} 页，下一页 ▸`} plain onPress={() => update($, achPage, () => (at + 1) % pages)} /> : null}
         </Box>
         {og === '' ? <Text dimColor>点上面的分类，看已解锁和未解锁的成就。</Text> : null}
-        {ACHS.filter(a => a.g === og && have.includes(a.id)).map(a => <Text key={a.id}>{`✓ ${a.name}　${a.desc}　+${a.rw}♥`}</Text>)}
-        {ACHS.filter(a => a.g === og && !a.hid && !have.includes(a.id)).map(a => (
-          <Text key={a.id} dimColor>{`· ${a.name}　${a.desc}${a.goal > 1 ? `　${Math.min(a.cur(achCtx), a.goal)}/${a.goal}` : ''}　+${a.rw}♥`}</Text>
-        ))}
-        {og !== '' && ACHS.filter(a => a.g === og && a.hid && !have.includes(a.id)).length > 0
-          ? <Text dimColor>{`？ 还有 ${ACHS.filter(a => a.g === og && a.hid && !have.includes(a.id)).length} 个隐藏成就等你发现`}</Text>
-          : null}
+        {rows.slice(at * ACH_PER_PAGE, (at + 1) * ACH_PER_PAGE).map(r => <Text key={r.id} dimColor={!r.done}>{r.text}</Text>)}
       </Box>
     ) : null
 
@@ -1729,7 +2043,7 @@ export const register: Register = on => {
       const n = (v: number | null) => (v === null ? '--' : `${v}%`)
       return (
         <Box flexDirection="column">
-          <Text wrap="truncate">{`(${m}) ${line} · CTX ${n(c)} · 5H ${n(f5)} · 7D ${n(f7)} · ♥Lv.${lvl}`}</Text>
+          <Text wrap="truncate">{`(${m}) ${line} · CTX ${n(c)}${skip5 ? '' : ` · 5H ${n(f5)}`} · 7D ${n(f7)} · ♥Lv.${lvl}`}</Text>
           {btnRow}
           {sumPanel}
           {achPanel}
@@ -1737,7 +2051,10 @@ export const register: Register = on => {
       )
     }
 
-    const helpers = na > 0 ? await swarmLayer($, na) : ''
+    const fx = (await read($, festDemo)) || fxOf(now)
+    const helpers = fxLayer(fx) + (na > 0 ? await swarmLayer($, na) : '')
+    const cn = await read($, ctxNote)
+    const left = (iso: string | null) => (narrow && untilText(iso, now) !== '--' ? `余${untilText(iso, now)}` : '')      // the countdowns stand on the right when there is room
     const sprite = (await loadSprite($, shown)) || (await loadSprite($, 'work'))      // a pose whose picture is not drawn yet falls back to 'work'
 
     return (
@@ -1745,7 +2062,7 @@ export const register: Register = on => {
         <Box flexDirection="row" alignItems="center" gap={1} paddingX={1}>
           <Svg source={petSvg(shown, sprite, asMood, helpers)} alt={`pet: ${shown}`} width={96} height={105} />
           <Box flexDirection="column" gap={0}>
-            <Svg source={barsSvg(c, f5, f7, faded)} alt="usage bars" width={262} height={64} />
+            <Svg source={barsSvg({ c, cn, f5, n5: left(r5), f7, n7: left(r7), faded, skip5 })} alt="usage bars" width={262} height={64} />
             <Box flexDirection="row" gap={2}>
               <Text wrap="truncate">{line}</Text>
               {narrow ? <Box flexShrink={0}><Text dimColor wrap="truncate">{heartText}</Text></Box> : null}      {/* wide: the hearts sit in the right-hand block, so a long line does not push it out */}
@@ -1754,13 +2071,13 @@ export const register: Register = on => {
           </Box>
           {narrow ? null : <Box flexDirection="row" gap={1} marginLeft={1} flexShrink={0}>
             <Box flexDirection="column" gap={0} flexShrink={0}>
-              <Text dimColor wrap="truncate">{`5H 重置 ${untilText(r5, now)}`}</Text>
+              {skip5 ? null : <Text dimColor wrap="truncate">{`5H 重置 ${untilText(r5, now)}`}</Text>}
               <Text dimColor wrap="truncate">{`7D 重置 ${untilText(r7, now)}`}</Text>
               <Text dimColor wrap="truncate">{`缓存 ${hit === null ? '--' : hit + '%'}${hitOld ? '*' : ''}`}</Text>
               <Text dimColor wrap="truncate">{heartText}</Text>
             </Box>
             <Box flexDirection="column" gap={0} flexShrink={0}>
-              <Text dimColor wrap="truncate">{`本会话 ${usd === null ? '--' : '$' + usd.toFixed(2)}`}</Text>
+              <Box paddingLeft={1}><Text dimColor wrap="truncate">{`本会话 ${usd === null ? '--' : '$' + usd.toFixed(2)}`}</Text></Box>
               {sumBtn}
               {achBtn}
             </Box>

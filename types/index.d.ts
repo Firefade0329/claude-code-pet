@@ -11,6 +11,12 @@ declare module 'claude-code' {
       fiveReset: string | null
       sevenReset: string | null
       stale: boolean
+      noFive: boolean
+      ctxNote: string
+      history: DayRec[]
+      festDemo: string
+      sumTab: SumTab
+      achPage: number
       cacheHit: number | null
       cacheRead: number
       cacheAll: number
@@ -56,5 +62,7 @@ export type Sprite = PetMode | 'shy' | 'surprised' | 'proud' | 'heart' | 'long' 
 export type WorkKind = '' | 'read' | 'search' | 'web' | 'edit' | 'run' | 'agent' | 'other'
 export type ReactKind = 'none' | 'pat' | 'poke' | 'flash'
 export type Today = { d: string; turns: number; tools: number; pats: number; focus: number; rests: number; pts: number }
+export type SumTab = 'today' | 'week' | 'all'
+export type DayRec = { d: string; turns: number; tools: number; focus: number }
 export type Stats = { turns: number; tools: number; pats: number; focus: number; night: number; longest: number; pokes: number; compacts: number; breaks: number; errors: number; wakes: number; bursts: number; ignored: number; recoveries: number; busyDays: number; comforts: number; peak: number; agentsMade: number; swarm: number }
 export type Streak = { last: string; n: number; max: number }
