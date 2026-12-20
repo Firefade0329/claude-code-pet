@@ -8,17 +8,25 @@ A small plugin for Claude Code that puts a Q-version maid mascot above the promp
 
 ## 截图 / Screenshots
 
-日常状态：小人、CTX / 5H / 7D 进度条、重置倒计时、缓存命中率、今日统计、好感度。
+日常状态：小人、CTX / 7D 进度条（账号有 5 小时额度时还有 5H）、已用和总的上下文、重置倒计时、缓存命中率、今日统计、好感度和满级后的羁绊。
 
 ![main](docs/main.png)
 
-成就面板：按分类折叠，已解锁和未解锁分开显示，未解锁的显示进度和奖励。
-
-![achievements](docs/achievements.png)
-
-番茄钟专注中，以及压缩上下文时的专属姿势：
+番茄钟专注中：
 
 ![focus](docs/focus.png)
+
+摸摸头：
+
+![pat](docs/pat.png)
+
+点开“今日”，有今日小结、近 7 天、一路走来三页（每天的记录从 v0.7.0 开始存，所以刚更新时只有今天）：
+
+![week](docs/week.png)
+
+下面两张是早期版本的截图，排版和现在不一样：成就面板（现在分页显示，没完成的排前面），以及压缩上下文时的专属姿势。
+
+![achievements](docs/achievements.png)
 
 ![compact](docs/compact.png)
 
