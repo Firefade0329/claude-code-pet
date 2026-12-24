@@ -4,7 +4,7 @@ Claude Code 输入框上方的女仆桌宠插件。公开仓库，MIT 协议；`
 
 ## 先看这个：哪些文件能改，哪些不能
 
-- **`hooks/register.tsx` 是构建产物，不要直接改它。** 它由维护者本机的模板和构建脚本生成，那些源文件**不在这个仓库里**。在这里改了它，下次维护者本机重新构建就会被覆盖，两边会对不上。
+- **`hooks/register.tsx` 是构建产物，不要直接改它。** 它由模板、原图和构建脚本生成：构建脚本公开在 `tools/`，模板和原图只在维护者本机，**不在这个仓库里**，所以在这里没法重新构建。在这里改了它，下次维护者本机重新构建就会被覆盖，两边会对不上。
 - 代码层面的问题（bug、新功能），请**写成 issue 或在说明里把改动讲清楚**，交给维护者在本机改源码并重新构建，不要直接改 `register.tsx`。
 - **可以直接改的：** `README.md`、`CHANGELOG.md`、`docs/` 里的文档、`.gitignore`。
 - 不要改版本号、不要打版本标签、不要发布 Release；这些由维护者在本机构建后一起完成。
@@ -18,6 +18,7 @@ Claude Code 输入框上方的女仆桌宠插件。公开仓库，MIT 协议；`
 - `types/index.d.ts`：状态类型声明
 - `pet.test.ts`：自动化测试（母本在作者本机的 `pet\src\pet.test.ts`，这里是复制过来的；要改测试先改母本再复制，别只改这里）
 - `.claude-plugin/plugin.json`：插件清单（版本号、作者、协议；由构建脚本生成，不要手改）
+- `tools/`：构建脚本的公开副本，只供查看（见 `tools/README.md`）
 - `CHANGELOG.md`、`README.md`：更新记录和说明
 
 ## 校验和测试（如果环境里有 Claude Code 命令行）
@@ -43,13 +44,13 @@ claude plugin test .
 ## 更新文档的规矩
 
 - 写 README / CHANGELOG 时，只写已经确认的事实；没验证过的要写明“没验证”。
-- CHANGELOG 按版本分节，每节分“新增、修复、文档”。
+- CHANGELOG 按版本分节，每节按需要分“新增、修复、性能、文档”。
 
 ## 公开仓库的底线
 
 - 绝不写入真实姓名、邮箱、本机路径（如盘符、用户目录）、令牌、密码。
 - 提交作者使用 GitHub 的 noreply 邮箱，作者名为 Firefade0329。
-- 提交信息末尾带 `Co-Authored-By: Claude <noreply@anthropic.com>` 署名行。
+- 提交信息末尾带 `Co-Authored-By: Claude <noreply@anthropic.com>` 署名行，名字里可以带型号（如 `Claude Opus 5.6`）。
 
 ## 和用户沟通
 
