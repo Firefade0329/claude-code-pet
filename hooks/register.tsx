@@ -159,7 +159,7 @@ const TOOL_KIND: Record<string, WorkKind> = {
 // the kinds that have a picture of their own; the others keep the typing pose
 const KIND_SPRITE: Partial<Record<WorkKind, Sprite>> = { read: 'read', search: 'search', web: 'web' }
 const FOCUS_MS = 25 * 60 * 1000
-const BUILD_INFO = 'v0.7.1 · built 2026-12-20 02:05'      // filled in by build.py: tells which build a conversation has loaded (/pet version)
+const BUILD_INFO = 'v0.7.2 · built 2026-12-23 20:47'      // filled in by build.py: tells which build a conversation has loaded (/pet version)
 let demoRemind = false      // true while the reminder on screen comes from the /pet rest demo (continuing is not counted)
 let moodDemoUntil = 0      // end time of a mood shown by the /pet mood demo (a demo worry is not a real worry: no recovery, no comfort is counted)
 let demoBreakEnd = 0      // end time of a break started by the /pet break demo
@@ -681,6 +681,13 @@ const ANIM: Record<Sprite, string> = {
   compact: '<animateTransform attributeName="transform" type="translate" values="0 0;-3 0;3 0;-3 0;0 0" dur="0.45s" repeatCount="indefinite"/>',
 }
 
+// A picture in which anything moves is painted anew for every frame of the screen, all day long; one in which nothing moves costs nothing.
+// So no motion here is endless: it plays for a moment, rests, and starts again when its own end is `rest` seconds ago.
+// (`freeze`: during the rest she stays as the motion left her, so nothing jumps.)
+const BUSY_POSES: Sprite[] = ['work', 'think', 'read', 'search', 'web', 'wait', 'worry', 'compact', 'greet', 'shy', 'heart', 'up1']
+const paced = (anim: string, id: string, play: number, rest: number) =>
+  anim.replace(/dur="([\d.]+)s" repeatCount="indefinite"/, (_, d) => `id="${id}" dur="${d}s" begin="0s;${id}.end+${rest}s" repeatCount="${Math.max(1, Math.round(play / Number(d)))}" fill="freeze"`)
+
 // Poses with a closed-eye patch get it inside the SAME svg: the patch is faded in for a moment by the svg itself.
 // (Swapping the whole svg for a blink restarted its bobbing animation, which looked like a jolt.)
 const svgMemo: Record<string, string> = {}
@@ -693,9 +700,9 @@ const petSvg = (m: Sprite, img: string, asMood: boolean = false, extra: string =
   if (svgMemo[key] !== undefined) return svgMemo[key] + extra + '</svg>'
   const bl = BLINK[m]
   const blink = bl
-    ? `<image x="${bl.box[0]}" y="${bl.box[1]}" width="${bl.box[2]}" height="${bl.box[3]}" opacity="0" href="data:image/webp;base64,${bl.b}"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.90;0.905;0.945;0.95;1" dur="4.6s" repeatCount="indefinite"/></image>`
+    ? `<image x="${bl.box[0]}" y="${bl.box[1]}" width="${bl.box[2]}" height="${bl.box[3]}" opacity="0" href="data:image/webp;base64,${bl.b}"><animate id="blink" attributeName="opacity" values="0;1;1;0" keyTimes="0;0.1;0.9;1" dur="0.23s" begin="4.1s;blink.end+4.37s"/></image>`
     : ''
-  svgMemo[key] = `<svg xmlns="http://www.w3.org/2000/svg" width="96" height="105" viewBox="0 0 201 220"><g>${(asMood && MOOD_ANIM[m]) || ANIM[m]}<image width="201" height="220" href="data:image/webp;base64,${img}"/>${blink}</g>`      // (the closing tag is added below: the helpers go in front of it)
+  svgMemo[key] = `<svg xmlns="http://www.w3.org/2000/svg" width="96" height="105" viewBox="0 0 201 220"><g>${paced((asMood && MOOD_ANIM[m]) || ANIM[m], 'pose', BUSY_POSES.includes(m) ? 2.4 : 3, BUSY_POSES.includes(m) ? 2.4 : 7)}<image width="201" height="220" href="data:image/webp;base64,${img}"/>${blink}</g>`      // (the closing tag is added below: the helpers go in front of it)
   return svgMemo[key] + extra + '</svg>'
 }
 
@@ -745,8 +752,11 @@ const wan = (n: number) => (n < 100000 ? String(Math.round(n / 1000) / 10) : Str
 const ctxText = (tokens: unknown, size: number) => (typeof tokens === 'number' && size > 0 ? `${wan(tokens)}/${Math.round(size / 1000) / 10}万` : '')
 
 // ---- what drifts past her on some days ----
-// Drawn by the picture itself (SMIL), a handful of small shapes, so it costs no redraw. x, size, seconds, delay.
-const DRIFT: number[][] = [[14, 5, 7.5, 0], [48, 3.5, 9, 3.1], [84, 4.5, 8.2, 5.7], [120, 3.5, 9.6, 1.4], [152, 5, 7.9, 4.2], [184, 4, 8.8, 6.5]]
+// Drawn by the picture itself (SMIL), a handful of small shapes: a flurry, then a pause (see `paced`). All of them follow the first one, so
+// that they rest at the same time. x, size, seconds, delay.
+const FX_REST = 25
+const DRIFT: number[][] = [[14, 5, 7.5, 0], [48, 3.5, 9, 1.6], [84, 4.5, 8.2, 2.9], [120, 3.5, 9.6, 0.7], [152, 5, 7.9, 2.2], [184, 4, 8.8, 1.2]]
+const fxBegin = (i: number, at: number) => `${i === 0 ? 'id="fx" ' : ''}begin="${at}s;fx.end+${FX_REST + at}s"`
 const SPARK: number[][] = [[16, 30, 7], [186, 46, 8], [30, 112, 5], [178, 128, 6], [12, 186, 6], [192, 196, 5]]
 const fxMemo: Record<string, string> = {}
 const fxLayer = (fx: string) => {
@@ -754,7 +764,7 @@ const fxLayer = (fx: string) => {
   let out = ''
   if (fx === 'gold') {
     out = SPARK.map(([x, y, r], i) =>
-      `<path transform="translate(${x} ${y})" d="M0 ${-r}L${r * 0.28} ${-r * 0.28}L${r} 0L${r * 0.28} ${r * 0.28}L0 ${r}L${-r * 0.28} ${r * 0.28}L${-r} 0L${-r * 0.28} ${-r * 0.28}Z" fill="${i % 2 ? '#f87171' : '#fbbf24'}" opacity="0"><animate attributeName="opacity" values="0;1;0;0" keyTimes="0;0.25;0.5;1" dur="3.6s" begin="${-i * 0.6}s" repeatCount="indefinite"/></path>`).join('')
+      `<path transform="translate(${x} ${y})" d="M0 ${-r}L${r * 0.28} ${-r * 0.28}L${r} 0L${r * 0.28} ${r * 0.28}L0 ${r}L${-r * 0.28} ${r * 0.28}L${-r} 0L${-r * 0.28} ${-r * 0.28}Z" fill="${i % 2 ? '#f87171' : '#fbbf24'}" opacity="0"><animate attributeName="opacity" values="0;1;0;0" keyTimes="0;0.25;0.5;1" dur="3.6s" ${fxBegin(i, Math.round(i * 6) / 10)} repeatCount="2"/></path>`).join('')
   } else if (fx === 'snow' || fx === 'petals' || fx === 'hearts') {
     out = DRIFT.map(([x, r, sec, at], i) => {
       const up = fx === 'hearts'
@@ -764,7 +774,7 @@ const fxLayer = (fx: string) => {
         : fx === 'petals' ? `<ellipse rx="${r + 1.5}" ry="${r * 0.6}" fill="#f9a8c4" transform="rotate(${i * 35})"/>`
         : `<path transform="scale(${r / 5})" d="M0 5C-9 -1 -5 -7 0 -3C5 -7 9 -1 0 5Z" fill="#f4587a"/>`
       const ys = up ? [230, 110, -12] : [-12, 110, 230]
-      return `<g opacity="0.9"><animateTransform attributeName="transform" type="translate" values="${x} ${ys[0]};${x + sway} ${ys[1]};${x} ${ys[2]}" dur="${sec}s" begin="${-at}s" repeatCount="indefinite"/>${shape}</g>`
+      return `<g opacity="0.9" transform="translate(-40 -40)"><animateTransform attributeName="transform" type="translate" values="${x} ${ys[0]};${x + sway} ${ys[1]};${x} ${ys[2]}" dur="${sec}s" ${fxBegin(i, at)}/>${shape}</g>`
     }).join('')
   }
   fxMemo[fx] = out
@@ -1007,7 +1017,7 @@ async function swarmLayer($: any, n: number): Promise<string> {
     const img = await loadSprite($, 'mini_' + MINI_POSE[i % MINI_POSE.length])
     if (!img) continue
     const slot = MINI_SLOTS[i]
-    out += `<g><animateTransform attributeName="transform" type="translate" values="0 0;0 -3;0 0" dur="${(0.55 + 0.1 * i).toFixed(2)}s" begin="-${(0.17 * i).toFixed(2)}s" repeatCount="indefinite"/><image x="${slot[0]}" y="${slot[1]}" width="56" height="62" href="data:image/webp;base64,${img}"/></g>`
+    out += `<g><animateTransform attributeName="transform" type="translate" values="0 0;0 -3;0 0" dur="${(0.55 + 0.1 * i).toFixed(2)}s" ${i === 0 ? 'id="mini" ' : ''}begin="${(0.17 * i).toFixed(2)}s;mini.end+${(2.4 + 0.17 * i).toFixed(2)}s" repeatCount="4"/><image x="${slot[0]}" y="${slot[1]}" width="56" height="62" href="data:image/webp;base64,${img}"/></g>`
   }
   if (n > MINI_SLOTS.length) out += `<g><circle cx="176" cy="24" r="19" fill="#f97316"/><text x="176" y="32" text-anchor="middle" font-family="Consolas,Menlo,monospace" font-size="22" font-weight="700" fill="#ffffff">${n > 99 ? '99+' : n}</text></g>`
   return out
@@ -1070,14 +1080,24 @@ async function touched($: any) {
 }
 
 async function react($: any, kind: 'pat' | 'poke') {
-  await touched($)
   const now = await $.clock.now()
   const wasAsleep = (await read($, mode)) === 'sleep'
-  await update($, reactKind, () => kind)
-  await update($, reactAt, () => now)
   const token = (await read($, reactToken)) + 1
   await update($, reactToken, () => token)
+  await update($, reactAt, () => now)      // (before the kind: the redraw must not show the new reaction with the last one's line)
+  await update($, reactKind, () => kind)
   if (wasAsleep) await setMode($, 'idle')
+  $.clock.after(REACT_FOR_MS, async () => {
+    if ((await read($, reactToken)) === token) await update($, reactKind, () => 'none' as ReactKind)
+  })
+  // The app shows the button as busy until this function is done, so the counting (a dozen reads and writes of the shared save file, one
+  // after the other, each waiting for the file's lock) is not waited for.
+  $.clock.after(1, () => quietly(() => countReaction($, kind, now, wasAsleep)))
+}
+
+// what a click on her is worth: the counters, the points, the mood and the achievements
+async function countReaction($: any, kind: 'pat' | 'poke', now: number, wasAsleep: boolean) {
+  await touched($)
   if (kind === 'pat') {
     // (asked before the good feeling below: a pat does not end a worry, but the first one counts as comfort.)
     // Check and mark in one step: two pats that arrive together must not both count (the lock holds the second one back until the first has marked).
@@ -1102,9 +1122,6 @@ async function react($: any, kind: 'pat' | 'poke') {
     if (burst) recentPokes = []
     await bumpStats($, { pokes: 1, wakes: wasAsleep ? 1 : 0, bursts: burst ? 1 : 0 })
   }
-  $.clock.after(REACT_FOR_MS, async () => {
-    if ((await read($, reactToken)) === token) await update($, reactKind, () => 'none' as ReactKind)
-  })
 }
 
 // How much of what was sent came from the prompt cache, in whole percent (rounded down: 100 means all of it); null when nothing was sent.
@@ -1124,12 +1141,13 @@ async function noteCache($: any, u: unknown): Promise<boolean> {
 // environment), else the model's. The engine settles which one counts, and 'summary' is a local estimate that sends no request.
 const WINDOW_FRESH_MS = 10 * 1000      // a busy turn measures after every response: do not ask each time
 let win = { size: 0, own: false, model: 0, at: 0 }
+let cacheKnown = false      // the last look at the window also told the cache figure (see refreshUsage)
 async function contextWindow($: any, model: number, force: boolean): Promise<number> {
   const now = await $.clock.now()
   if (!force && win.size > 0 && win.model === model && Math.abs(now - win.at) < WINDOW_FRESH_MS) return win.size
   try {
     const b = (await $.session.usage({ breakdown: 'summary' }))?.context?.breakdown
-    if (b?.apiUsage) await quietly(() => noteCache($, b.apiUsage))      // (the same answer tells what the last response took from the cache)
+    if (b?.apiUsage) await quietly(async () => { cacheKnown = await noteCache($, b.apiUsage) })      // (the same answer tells what the last response took from the cache)
     const size = num(b?.rawMaxTokens)
     if (size > 0) win = { size, own: b.autocompactSource !== 'auto', model, at: now }
     else win = { size: model, own: false, model, at: now }
@@ -1163,7 +1181,9 @@ async function refreshContext($: any): Promise<boolean> {
 }
 // the same at the end of a turn; tells whether the cache figure of the last answer is known
 async function refreshUsage($: any): Promise<boolean> {
+  cacheKnown = false
   await refreshContext($)
+  if (cacheKnown) return true      // (the summary goes through the whole conversation: it is not asked for a second time)
   return noteCache($, (await $.session.usage({ breakdown: 'summary' }))?.context?.breakdown?.apiUsage)
 }
 async function windowText($: any): Promise<string> {
@@ -2013,26 +2033,38 @@ export const register: Register = on => {
       const fest = festOf(now)
       if (fest && (mood === 'calm' || mood === 'excited') && Math.floor(t / 1000) % 2 === 0) line = say('fest_' + fest, lvl, Math.floor(t / 2000))
     }
-    const sumLabel = `今日 ${gone.turns} 轮·${shortCount(gone.tools)} 工具${gone.focus > 0 ? `·${gone.focus} 番茄` : ''} ${sum ? '▾' : '▸'}`
-    const rowLabels = ['摸摸头', '戳一下'].concat(
-      be > 0 ? [] : fe > 0 ? [`放弃 · 剩${focusLeft}分`] : ['专注 25 分钟'],
-      c !== null && c >= COMPACT_BTN_AT && m !== 'compact' ? ['压缩上下文'] : [],
-      be > 0 ? [`结束休息 · 剩${breakLeft}分`] : [], due ? ['知道啦'] : [], warn && !due ? ['知道啦'] : [], ['隐藏'])
-    const need = NARROW_COLS + Math.max(-SUM_LABEL_GAIN, sumLabel.length - SUM_LABEL_BASE) + Math.max(0, rowCost(rowLabels) - ROW_BASE_COST)
-    if (e.surface === 'desktop') lastFit = { cols: e.props.bodyColumns, need, rows: num(e.props.maxRows) }
-    const narrow = e.props.bodyColumns < need      // the right-hand columns do not fit: their two buttons go into the button row
+    const canCompact = c !== null && c >= COMPACT_BTN_AT && m !== 'compact'
+    const asks = due || warn      // a reminder or a warning waits for its "知道啦"
+    const arrow = sum ? '▾' : '▸'
+    const sumLong = `今日 ${gone.turns} 轮·${shortCount(gone.tools)} 工具${gone.focus > 0 ? `·${gone.focus} 番茄` : ''} ${arrow}`
+    const sumShort = `今日 ${gone.turns} 轮 ${arrow}`      // (the rest of it stands in the panel the button opens)
+    const rowOf = (tight: boolean) => ['摸摸头'].concat(
+      tight && (canCompact || asks) ? [] : ['戳一下'],
+      be > 0 || (tight && canCompact && asks && fe === 0) ? [] : fe > 0 ? [`放弃 · 剩${focusLeft}分`] : ['专注 25 分钟'],
+      canCompact ? [tight ? '压缩' : '压缩上下文'] : [],
+      be > 0 ? [`结束休息 · 剩${breakLeft}分`] : [], asks ? ['知道啦'] : [], ['隐藏'])
+    const needOf = (label: string, tight: boolean) => NARROW_COLS + Math.max(-SUM_LABEL_GAIN, label.length - SUM_LABEL_BASE) + Math.max(0, rowCost(rowOf(tight)) - ROW_BASE_COST)
+    // A long day (more turns, a tomato), a full context (its button) and the one-hour reminder all make the band wider. The right-hand block
+    // used to go for each of them; now the label gets shorter first, then the button row, and the block goes only when that is not enough.
+    const cols = e.props.bodyColumns
+    const need = needOf(sumShort, true)
+    const short = cols < needOf(sumLong, false) && cols >= need
+    const tight = short && cols < needOf(sumShort, false)
+    const sumLabel = short ? sumShort : sumLong
+    if (e.surface === 'desktop') lastFit = { cols, need, rows: num(e.props.maxRows) }
+    const narrow = cols < need      // the right-hand columns do not fit: their two buttons go into the button row
     const sumBtn = <Button key="sum" label={sumLabel} plain dimColor onPress={() => toggleSum($)} />
     const achBtn = <Button key="ach" label={`成就 ${have.filter(id => ACHS.some(a => a.id === id)).length}/${ACHS.length} ${open ? '▾' : '▸'}`} plain dimColor onPress={() => toggleAch($)} />
     const btnRow = (
       <Box flexDirection="row" columnGap={e.surface === 'desktop' ? 1 : 2} rowGap={0} flexWrap={e.surface === 'desktop' && !narrow ? 'nowrap' : 'wrap'}>
         <Button key="pat" label="摸摸头" plain dimColor onPress={() => react($, 'pat')} />
-        <Button key="poke" label="戳一下" plain dimColor onPress={() => react($, 'poke')} />
-        {be > 0
+        {tight && (canCompact || asks) ? null : <Button key="poke" label="戳一下" plain dimColor onPress={() => react($, 'poke')} />}
+        {be > 0 || (tight && canCompact && asks && fe === 0)
           ? null      // during the break the row shows "结束休息" instead (keeps the row as short as while a timer runs)
           : fe > 0
             ? <Button key="focus" label={`放弃 · 剩${focusLeft}分`} plain dimColor onPress={() => cancelFocus($)} />
             : <Button key="focus" label="专注 25 分钟" plain dimColor onPress={() => startFocus($)} />}
-        {c !== null && c >= COMPACT_BTN_AT && m !== 'compact' ? <Button key="compact" label="压缩上下文" plain dimColor onPress={() => fillCompact($)} /> : null}
+        {canCompact ? <Button key="compact" label={tight ? '压缩' : '压缩上下文'} plain dimColor onPress={() => fillCompact($)} /> : null}
         {be > 0 ? <Button key="brk" label={`结束休息 · 剩${breakLeft}分`} plain dimColor onPress={() => endBreak($)} /> : null}
         {due ? <Button key="rest" label="知道啦" plain onPress={() => dismissRemind($)} /> : null}
         {warn && !due ? <Button key="warnok" label="知道啦" plain onPress={() => dismissWarn($)} /> : null}

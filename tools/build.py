@@ -68,7 +68,7 @@ for n in BLINKS:
     src = src.replace('@@%s_blink_box@@' % n, '%.2f, %.2f, %.2f, %.2f' % (box[0] * k, box[1] * k, (box[2] - box[0]) * k, (box[3] - box[1]) * k))
 
 import datetime
-VERSION = '0.7.1'
+VERSION = '0.7.2'
 src = src.replace('@@version@@', VERSION).replace('@@build@@', datetime.datetime.now().strftime('%Y-%m-%d %H:%M'))
 assert '@@' not in src, 'unreplaced placeholder'
 

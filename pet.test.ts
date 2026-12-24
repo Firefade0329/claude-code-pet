@@ -165,9 +165,10 @@ test('demo command: /pet rest shows the reminder button', async ($, on) => {
 
 
 test('shared store: points earned in another conversation are not overwritten', async ($, on) => {
-  await engine($, on, { affection: 100 })      // this conversation has not loaded it (its own value is still 0)
+  const clock = await engine($, on, { affection: 100 })      // this conversation has not loaded it (its own value is still 0)
   const m = await mount($, 'desktop')
   await $.ui.press({ plugin: 'pet', key: 'pat' })
+  await counted(clock)
   expect(await count(m, /Lv\.4/)).toBe(1)      // 100 + 1 = 101 points (Lv.4 = 72..120 on the 0.4.0 curve), not 0 + 1
 })
 
@@ -198,9 +199,10 @@ test('usage warning: shows once when 5H crosses 80%, can be dismissed, goes away
 
 
 test('level up: crossing a level shows its line and pose', async ($, on) => {
-  await engine($, on, { affection: 9 })
+  const clock = await engine($, on, { affection: 9 })
   const m = await mount($, 'desktop')
   await $.ui.press({ plugin: 'pet', key: 'pat' })      // 9 + 1 = 10 points = level 2
+  await counted(clock)
   expect(await count(m, /提升到 Lv\.2/)).toBe(1)
 })
 
@@ -292,6 +294,8 @@ test('compact button: shows from 80% context, fills /compact for the person to c
 
 // ---------- achievements ----------
 const press = ($: any, key: string) => $.ui.press({ plugin: 'pet', key })
+// a click on her ends when the reaction shows; what it is worth is counted right after it, in the background
+const counted = (clock: any) => clock.advance(50)
 const hasText = async (m: any, re: RegExp) => (await count(m, re)) > 0
 // an achievement may be on a later page of its group: looks through all of them
 const inAch = async ($: any, m: any, re: RegExp) => {
@@ -337,6 +341,7 @@ test('achievements: 5 quick pokes unlock the hidden 戳戳戳, 50 pokes unlock �
   const clock = await engine($, on)
   const m = await mount($, 'desktop')
   for (let i = 0; i < 5; i++) await press($, 'poke')
+  await counted(clock)
   await press($, 'ach')
   await press($, 'ag-secret')
   expect(await inAch($, m, /✓ 戳戳戳/)).toBe(true)
@@ -344,6 +349,7 @@ test('achievements: 5 quick pokes unlock the hidden 戳戳戳, 50 pokes unlock �
     await clock.advance(11000)
     await press($, 'poke')
   }
+  await counted(clock)
   await press($, 'ag-play')
   expect(await inAch($, m, /✓ 戳戳乐/)).toBe(true)
 })
@@ -356,6 +362,7 @@ test('achievements: poking her awake 10 times unlocks 别吵醒我', async ($, o
     await clock.advance(6 * 60 * 1000)
     await press($, 'poke')
   }
+  await counted(clock)
   await press($, 'ach')
   await press($, 'ag-secret')
   expect(await inAch($, m, /✓ 别吵醒我/)).toBe(true)
@@ -408,15 +415,16 @@ test('achievements: old saved stats without the newer counters still load and co
 test('achievements: many unlocked at once give one toast, not a flood', async ($, on) => {
   const toasts: string[] = []
   toastSink = toasts
-  await engine($, on, { stats: { turns: 600, tools: 1200, pats: 60, focus: 12, night: 1, longest: 700000 }, achieved: [] })
+  const clock = await engine($, on, { stats: { turns: 600, tools: 1200, pats: 60, focus: 12, night: 1, longest: 700000 }, achieved: [] })
   await mount($, 'desktop')
   await press($, 'poke')
+  await counted(clock)
   expect(toasts.filter(t => /一口气解锁了/.test(t)).length).toBe(1)
   expect(toasts.filter(t => /^达成成就|^成就解锁|^新成就/.test(t)).length).toBe(0)
 })
 
 test('achievements: unlocking the last ordinary one unlocks 全部收集', async ($, on) => {
-  await engine($, on, {
+  const clock = await engine($, on, {
     stats: { turns: 10000, tools: 500000, pats: 1000, focus: 50, night: 1, longest: 181 * 60000, pokes: 50, compacts: 100, breaks: 10, errors: 10, peak: 1, wakes: 0, bursts: 0, ignored: 0, recoveries: 10, busyDays: 10, agentsMade: 1000, swarm: 15 },
     streak: { last: '2000-1-1', n: 100, max: 100 },
     affection: 1975 + 2500,
@@ -425,6 +433,7 @@ test('achievements: unlocking the last ordinary one unlocks 全部收集', async
   })
   const m = await mount($, 'desktop')
   await press($, 'poke')
+  await counted(clock)
   await press($, 'ach')
   await press($, 'ag-secret')
   expect(await inAch($, m, /✓ 全部收集/)).toBe(true)
@@ -583,9 +592,10 @@ test('demo: carrying on after /pet rest is not counted as ignoring a real remind
 
 // ---------- audit follow-ups (0.3.4) ----------
 test('pat: ten clicks at the same moment still pay only five', async ($, on) => {
-  await engine($, on)
+  const clock = await engine($, on)
   const m = await mount($, 'desktop')
   await Promise.all(Array.from({ length: 10 }, () => press($, 'pat')))
+  await counted(clock)
   expect(await count(m, /Lv\.1 · 5\//)).toBe(1)
 })
 
@@ -921,7 +931,7 @@ test('mood demo: /pet mood <name> shows that mood for two minutes; a wrong name 
   expect(JSON.stringify(bad)).toContain('/pet mood calm')
 })
 
-test('mood: worry as a mood shakes a few times and then keeps still; the reaction to the error itself keeps shaking while it lasts', async ($, on) => {
+test('mood: worry as a mood shakes a few times and then keeps still; the reaction to the error itself goes on shaking, with pauses', async ($, on) => {
   const clock = await engine($, on)
   await clock.set(at(15))
   const m = await mount($, 'desktop')
@@ -930,12 +940,12 @@ test('mood: worry as a mood shakes a few times and then keeps still; the reactio
   await clock.advance(1000)
   await $.turn.complete({ reason: 'error', answer: '', durationMs: 1000, isAborted: false, turnId: 'q1' } as any)
   await clock.advance(2000)      // the pose of the error itself
-  expect(await petSource()).toMatch(/<animateTransform[^>]*repeatCount="indefinite"/)
+  expect(await petSource()).toMatch(/<animateTransform[^>]*begin="0s;pose\.end\+[\d.]+s"/)      // (it starts again after each pause)
   await clock.advance(8000)      // it is over; what is left is the mood
   expect(await faces(m)).toEqual(['pet: worry'])
   const src = await petSource()
   expect(src).toMatch(/<animateTransform[^>]*repeatCount="8"/)
-  expect(src).not.toMatch(/<animateTransform[^>]*repeatCount="indefinite"/)      // (the blink of the eyes goes on, of course)
+  expect(src).not.toMatch(/<animateTransform[^>]*pose\.end/)      // (it does not start again; the blink of the eyes goes on, of course)
 })
 
 // ---------- mood achievements and the recovery (0.5.0) ----------
@@ -1116,10 +1126,10 @@ test('comfort: pats while she is worried count once per worry; five worries comf
   expect(await inAch($, m, /✓ 贴心安慰/)).toBe(true)
 })
 
-// the window: the right-hand block goes when the band is narrower than the threshold (93 cells with a short 'today' button; longer button rows need more)
+// the window: the right-hand block goes when the band is narrower than the threshold (93 cells; the 'today' button and the button row get shorter before it goes)
 const mountCols = ($: any, cols: number) => $.ui.mount({ plugin: 'pet', surface: 'desktop', component: 'AbovePrompt', props: { ...PROPS, bodyColumns: cols } })
 const rightBlock = (m: any) => count(m, /5H 重置/)
-for (const [name, edge] of [['normal', 93], ['with the compact button', 106], ['while a focus timer runs', 94]] as [string, number][]) {
+for (const [name, edge] of [['normal', 93], ['with the compact button', 93], ['while a focus timer runs', 94]] as [string, number][]) {
   for (const [cols, want] of [[edge - 1, 0], [edge, 1]] as [number, number][]) {
     test(`window: ${name}: ${cols} cells ${want ? 'keep' : 'drop'} the right-hand block`, async ($, on) => {
       on('session.measure', (_: any, e: any) => ({ changed: e.changed } as any))
@@ -1702,13 +1712,18 @@ test('window: 10958 tools today still fit at 93 cells; the label is short and le
   expect(await rightBlock(m)).toBe(1)
 })
 
-test('window: a finished timer is in the label again, and the block needs its room', async ($, on) => {
+test('window: a finished timer is in the label again while there is room for it; then the label gets shorter, not the block', async ($, on) => {
   const clock = await engine($, on, busyToday(2))
   await startSession($, clock)
   const m = await mountCols($, 96)
   expect(await countBtn(m, /^今日 37 轮·1万 工具·2 番茄 ▸$/)).toBe(1)
   expect(await rightBlock(m)).toBe(1)
-  expect(await rightBlock(await mountCols($, 95))).toBe(0)
+  const less = await mountCols($, 95)      // one cell less: the label gets shorter, the block stays
+  expect(await countBtn(less, /^今日 37 轮 ▸$/)).toBe(1)
+  expect(await rightBlock(less)).toBe(1)
+  const none = await mountCols($, 92)      // too narrow for any of it: the long label is back, in the button row
+  expect(await countBtn(none, /^今日 37 轮·1万 工具·2 番茄 ▸$/)).toBe(1)
+  expect(await rightBlock(none)).toBe(0)
 })
 
 const WEEK = { kind: 'seven_day', percentUsed: 26, resetsAt: '2030-01-01T00:00:00Z' }
@@ -1832,6 +1847,7 @@ test('bond: points after Lv.20 count on; the step shows beside the level and a n
   const m = await mount($, 'desktop')
   expect(await hasText(m, /♥ Lv\.20 MAX/)).toBe(true)
   await press($, 'pat')      // +1: 2225 = 1975 + 250
+  await counted(clock)
   expect(await hasText(m, /♥ Lv\.20 ✦1/)).toBe(true)
   expect(toasts.filter(t => /羁绊 1 级/.test(t)).length).toBe(1)
   await press($, 'sum')
@@ -1886,7 +1902,7 @@ for (const [name, ms, line] of [
     await startSession($, clock)
     const m = await mount($, 'desktop')
     expect(line.test(toasts[0] ?? '')).toBe(true)
-    expect(await petSrc(m)).toContain('repeatCount="indefinite"/><')
+    expect(await petSrc(m)).toContain('fx.end+')
     toastSink = null
   })
 }
@@ -2091,4 +2107,79 @@ test('tools: the calls of a turn that was interrupted or failed count too, the t
     await endTurn($, id, 1, 1, reason)
   }
   expect(await countBtn(m, /今日 0 轮·4 工具/)).toBe(1)
+})
+
+// ---------- 0.7.2: quick clicks, a right-hand block that stays, pictures that rest ----------
+
+for (const key of ['pat', 'poke']) {
+  test(`click: ${key} is over as soon as the reaction shows, however long the save file takes; it is counted all the same`, async ($, on) => {
+    let open: () => void = () => {}
+    const gate = new Promise<void>(r => { open = r })
+    let shut = false
+    const entries: Record<string, unknown> = { model: 2, affection: 100, achieved: ['first'], today: { d: dayKeyOfStart, turns: 1, tools: 1, pats: 0, focus: 0 } }
+    const clock = mock.clock(on)
+    on('store.get', async (_: any, e: any) => { if (shut) await gate; return { value: entries[e.key] } as any })
+    on('store.set', async (_: any, e: any) => { if (shut) await gate; entries[e.key] = e.value; return { value: undefined } as any })
+    on('ui.toast', () => ({ value: undefined } as any))
+    on('fs.read', () => ({ value: { base64: 'AAAA' } } as any))
+    await clock.set(DAY0)
+    const m = await mount($, 'desktop')
+    shut = true      // another conversation holds the save file
+    let over = false
+    const p = press($, key).then(() => { over = true })
+    for (let i = 0; i < 200 && !over; i++) await count(m, /./)
+    expect(over).toBe(true)
+    expect(await faces(m)).toEqual([key === 'pat' ? 'pet: shy' : 'pet: surprised'])
+    open()
+    await p
+    await counted(clock)
+    expect(((entries.stats ?? {}) as any)[key + 's']).toBe(1)
+    if (key === 'pat') expect(entries.affection).toBe(101)
+  })
+}
+
+test('window: a long day, a full context and the one-hour reminder at once do not push the right-hand block out', async ($, on) => {
+  contextEngine(on, { window: 1000000, own: 700000, asks: 0 })
+  const clock = await engine($, on, { model: 2, affection: 3168, today: { d: dayKeyOfStart, turns: 116, tools: 17196, pats: 5, focus: 1, rests: 1, pts: 45 } })
+  await startSession($, clock)
+  const m = await mountCols($, 93)
+  expect(await countBtn(m, /^今日 116 轮 ▸$/)).toBe(1)
+  expect(await rightBlock(m)).toBe(1)
+  await fill($, 600000)      // 86 %: the compact button and the warning
+  expect(await rightBlock(m)).toBe(1)
+  expect(await countBtn(m, '压缩')).toBe(1)
+  expect(await countBtn(m, '知道啦')).toBe(1)
+  expect(await countBtn(m, '摸摸头')).toBe(1)
+  expect(await countBtn(m, '隐藏')).toBe(1)
+  expect(await countBtn(m, '戳一下')).toBe(0)      // (makes room; it is back when the band is wide or the warning is over)
+  const wide = await mountCols($, 140)
+  expect(await countBtn(wide, '戳一下')).toBe(1)
+  expect(await countBtn(wide, '压缩上下文')).toBe(1)
+  expect(await countBtn(wide, /^今日 116 轮·1\.7万 工具·1 番茄 ▸$/)).toBe(1)
+})
+
+test('pictures: no pose, helper or drifting flake moves without a pause', async ($, on) => {
+  const clock = await engine($, on, { model: 2, affection: 3000 })
+  const m = await mount($, 'desktop')
+  for (const what of ['read', 'search', 'web', 'edit', 'long', 'hello', 'swarm 6', 'watch', 'mood sleepy', 'mood worried', 'fest snow', 'fest gold', 'fest hearts', 'fest petals']) {
+    await runPet($, what)
+    const src = await petSrc(m)
+    expect(src).not.toContain('indefinite')
+    expect((src.match(/<animate/g) ?? []).length).toBeGreaterThan(0)
+    await clock.advance(1000)
+  }
+})
+
+test('usage: the end of a turn goes through the conversation once, not twice', async ($, on) => {
+  let asks = 0
+  on('session.usage', (_: any, e: any) => {
+    if (e.breakdown === 'summary') asks++
+    return { value: { context: { tokens: 1000, window: 200000, breakdown: { rawMaxTokens: 200000, autocompactSource: 'auto', apiUsage: { input_tokens: 10, cache_read_input_tokens: 90, cache_creation_input_tokens: 0 } } }, rateLimits: [] } } as any
+  })
+  const clock = await engine($, on, { model: 2 })
+  const m = await mount($, 'desktop')
+  await $.turn.complete({ reason: 'answer', answer: '', durationMs: 1000, isAborted: false, turnId: 'u1', usage: { input_tokens: 50, cache_read_input_tokens: 50, cache_creation_input_tokens: 0 } } as any)
+  await clock.advance(1000)
+  expect(asks).toBe(1)
+  expect(await count(m, '缓存 90%')).toBe(1)      // the last answer's figure, not the turn's 50
 })
